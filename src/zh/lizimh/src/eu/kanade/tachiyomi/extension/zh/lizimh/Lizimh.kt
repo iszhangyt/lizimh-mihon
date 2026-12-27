@@ -1177,16 +1177,71 @@ abstract class Lizimh :
             val response = chain.proceed(fullRequest)
             if (!response.isSuccessful) return response
             val body = response.body
+            val contentType = body.contentType()
             val bytes = body.bytes()
+
+            // 已是明文图片直接返回
+            if (ImageDecoder.isValidImageHeader(bytes)) {
+                return response.newBuilder()
+                    .code(200)
+                    .removeHeader("Content-Range")
+                    .removeHeader("Content-Length")
+                    .body(bytes.toResponseBody(contentType))
+                    .build()
+            }
+
+            // 优先使用响应头下发的种子，缺失时按候选格式反解
             val headerSeed = response.header("x-image-enc-seed")?.toLongOrNull()
                 ?: response.header("x-amz-meta-image-enc-seed")?.toLongOrNull()
-            val decoded = ImageDecoder.decode(bytes, headerSeed) ?: bytes
+            val decoded = ImageDecoder.decode(bytes, headerSeed)
+            if (decoded != null) {
+                return response.newBuilder()
+                    .code(200)
+                    .removeHeader("Content-Range")
+                    .removeHeader("Content-Length")
+                    .body(decoded.toResponseBody(contentType))
+                    .build()
+            }
+
+            // 所有候选反解均失败时，改从明文域名（fmimg）同路径兜底取图并校验文件头
+            val fallback = fetchPlainImageFallback(chain, request.url.encodedPath)
+            if (fallback != null) return fallback
+
             return response.newBuilder()
-                .code(200)
-                .removeHeader("Content-Range")
                 .removeHeader("Content-Length")
-                .body(decoded.toResponseBody(body.contentType()))
+                .body(bytes.toResponseBody(contentType))
                 .build()
+        }
+
+        private fun fetchPlainImageFallback(chain: Interceptor.Chain, encodedPath: String): Response? {
+            for (host in linkedSetOf(jpPlainImageHost, DEFAULT_JP_PLAIN_IMAGE_HOST)) {
+                val fallbackUrl = "${host.trimEnd('/')}$encodedPath".toHttpUrlOrNull() ?: continue
+                val fallbackRequest = Request.Builder()
+                    .url(fallbackUrl)
+                    .header("User-Agent", IMAGE_USER_AGENT)
+                    .header("Referer", IMAGE_REFERER)
+                    .build()
+                try {
+                    val fallbackResponse = chain.proceed(fallbackRequest)
+                    if (!fallbackResponse.isSuccessful) {
+                        fallbackResponse.close()
+                        continue
+                    }
+                    val fallbackBody = fallbackResponse.body
+                    val fallbackContentType = fallbackBody.contentType()
+                    val fallbackBytes = fallbackBody.bytes()
+                    if (!ImageDecoder.isValidImageHeader(fallbackBytes)) continue
+                    return fallbackResponse.newBuilder()
+                        .code(200)
+                        .removeHeader("Content-Range")
+                        .removeHeader("Content-Length")
+                        .body(fallbackBytes.toResponseBody(fallbackContentType))
+                        .build()
+                } catch (_: IOException) {
+                    // 继续尝试下一个明文备用域名
+                }
+            }
+            return null
         }
     }
 

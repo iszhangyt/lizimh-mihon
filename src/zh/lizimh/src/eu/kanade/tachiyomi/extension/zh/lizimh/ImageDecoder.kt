@@ -95,7 +95,7 @@ internal object ImageDecoder {
         return x
     }
 
-    private fun isValidImageHeader(bytes: ByteArray): Boolean {
+    fun isValidImageHeader(bytes: ByteArray): Boolean {
         if (bytes.size < 12) return false
         val b0 = bytes[0].toInt() and 0xFF
         val b1 = bytes[1].toInt() and 0xFF
@@ -112,13 +112,20 @@ internal object ImageDecoder {
     private fun recoverSeed(bytes: ByteArray): Int? {
         for (known in KNOWN_HEADERS) {
             val seed = solveSeed(bytes, known) ?: continue
-            val head = ByteArray(16)
+            val maxOffset = known.keys.maxOrNull() ?: continue
+            if (maxOffset >= bytes.size) continue
+            val headLen = maxOf(16, maxOffset + 1)
+            val head = ByteArray(headLen)
             var state = seed
             for (i in head.indices) {
                 state = xorshift32(state)
                 head[i] = (bytes[i].toInt() xor (state and 0xFF)).toByte()
             }
-            if (isValidImageHeader(head)) return seed
+            // 解码后的头部必须与该候选格式的全部已知字节逐一相等，防止只验魔数误判
+            val allMatched = known.all { (offset, expected) ->
+                (head[offset].toInt() and 0xFF) == expected
+            }
+            if (allMatched && isValidImageHeader(head)) return seed
         }
         return null
     }
@@ -166,6 +173,10 @@ internal object ImageDecoder {
             rank++
         }
         if (rank < 32) return null
+        // 校验超定方程组其余行无矛盾（0 == 1），确保所有已知字节方程同时成立
+        for (i in rank until rows.size) {
+            if (rows[i] == (1L shl 32)) return null
+        }
 
         var seed = 0
         for (col in 0 until 32) {
