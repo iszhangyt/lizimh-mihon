@@ -1,0 +1,19 @@
+# 忽略本地研究资料与第三方参考目录
+资料/
+
+# 忽略本地签名密钥，严禁提交到仓库
+*.jks
+*.keystore
+*.p12
+
+# 构建与临时产物
+_keiyoushi/
+_repo_branch/
+repo_dist/
+build/
+.gradle/
+.idea/
+*.iml
+local.properties
+.DS_Store
+Thumbs.db
