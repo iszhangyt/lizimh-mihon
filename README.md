@@ -1,33 +1,84 @@
+<div align="center">
+
+<img src="src/zh/lizimh/res/mipmap-xxxhdpi/ic_launcher.png" width="96" alt="栗子漫画图标" />
+
 # 栗子漫画（Lizimh）Mihon 扩展
 
-面向 **Mihon / Komikku** 及兼容阅读器的「栗子漫画」第三方中文扩展源码仓库，基于 Keiyoushi 新一代 `KeiSource` 框架构建，支持通过 GitHub Actions 使用**固定签名证书**自动编译并发布独立 Mihon 插件商店索引。
+**面向 Mihon / Komikku 及兼容阅读器的中文漫画扩展与独立插件商店**
+
+[![Latest Release](https://img.shields.io/github/v/release/iszhangyt/lizimh-mihon?style=flat-square)](https://github.com/iszhangyt/lizimh-mihon/releases/latest)
+[![Extension Repo](https://img.shields.io/badge/Mihon%20Repo-repo%20分支-blue?style=flat-square)](https://github.com/iszhangyt/lizimh-mihon/tree/repo)
+[![License](https://img.shields.io/github/license/iszhangyt/lizimh-mihon?style=flat-square)](LICENSE)
+
+</div>
+
+---
+
+## 安装扩展
+
+### 方式一：通过 Mihon 插件商店订阅（推荐，支持自动检测更新）
+
+在 Mihon / Komikku 中添加以下插件商店链接（对应本仓库自动维护的 [`repo` 分支](https://github.com/iszhangyt/lizimh-mihon/tree/repo)）：
+
+```text
+https://raw.githubusercontent.com/iszhangyt/lizimh-mihon/repo/index.min.json
+```
+
+安装步骤（以 Mihon 中文界面为例）：
+
+1. 打开 Mihon，进入 **更多 → 设置 → 浏览 → 插件商店**（不同分支可能叫「扩展仓库」或 `Extension repos`）。
+2. 点击右下角 **添加**，粘贴上面的 `index.min.json` 链接并确认。
+3. 返回 **浏览 → 插件**，下拉刷新列表，找到 **Lizimh** 并点击安装。
+4. 首次安装如提示「未受信任」，点击该插件并选择 **信任**。
+
+> 本仓库每次正式发版均使用同一固定签名证书，后续有新版时可直接在 Mihon 内一键覆盖更新，无需卸载重装。
+
+### 方式二：手动下载 APK 安装
+
+前往 [GitHub Releases](https://github.com/iszhangyt/lizimh-mihon/releases/latest) 下载最新的 `tachiyomi-zh.lizimh-v*.apk`，在手机上直接安装，并在 Mihon 中信任该插件。
+
+---
+
+## 使用说明
+
+1. 安装完成后，在 Mihon 中进入 **浏览 → 中文 → 栗子漫画**。
+2. **浏览、热门、最新、筛选、搜索、详情、相关推荐与章节目录**均无需登录，开箱即用。
+3. **阅读章节**：
+   - **旧格式章节**：无需登录，扩展会自动探测图片页码供阅读。
+   - **新版 `$jp$` 章节**：需要登录栗子漫画账号。请进入 **栗子漫画 → 右上角菜单 → 设置**，填写：
+     - **用户名（邮箱）**：你的栗子漫画注册邮箱
+     - **密码**：对应账号密码
+     - **官方凭证 authorization（选填）**：如已有官方 App 的 JWT 凭证也可直接填入（优先于账号密码）
+4. 扩展会在凭证过期时自动重新登录；若服务端提示阅读时长不足且已开启「自动领取广告奖励」（默认开启），扩展会自动登记官方广告奖励并重试（每日上限与冷却仍由服务端控制）。
+
+### 扩展内设置项说明
+
+在 **栗子漫画 → 右上角菜单 → 设置** 中可按需调整：
+
+- **自定义域名 / 镜像站点**：默认「自动选择」，启动时自动从加密 DNS TXT 发现最新可用域名，主站异常时自动切换备用站；也可手动固定主站、备用站或填入自定义反代地址。
+- **用户名（邮箱）与密码 / authorization**：仅保存在本机 Mihon 的 `SharedPreferences` 中，登录时直连官方 HTTPS 接口，不经过任何第三方服务器。
+- **阅读时长不足时自动领取广告奖励**：默认开启，可按个人习惯随时关闭。
+- **图片线路**：
+  - 默认 **自动（`$jp$` 走 t2 主力线路并本地无损解码）**：不经过压缩代理，保留原图画质。
+  - 若主力线路访问较慢或异常，可切换为 **`$jp$` 走 fmimg 明文直连（备用）**。
+- **章节列表显示**：默认 **单话 + 番外**（无单话时显示全部），也可切换为 **全部** 或 **单行本 + 番外**，各类型分组倒序显示不穿插。
 
 ---
 
 ## 核心特性
 
-- **动态域名发现与容灾切换**：启动时通过 DoH（Google / AliDNS）查询加密 DNS TXT 记录自动获取最新接口域名；内置主站与备用站，单次请求失败自动故障转移，也支持在扩展设置中手动指定自定义域名或镜像站。
-- **新版 `$jp$` 图片本地无损解码**：从远程配置 `/app/api/configv3` 动态解析普通图床与 `$jp$` 图床，默认走主力线路并在本地无损解码混淆字节（`xorshift32` 前 64 KiB + GF(2) 高斯消元反解种子），不经过第三方压缩代理；同时支持在设置中切换 `fmimg` 明文直连备用。
-- **完整登录与阅读支持**：
-  - 旧格式无 `$jp$` 章节支持**免登录游客探测**阅读。
-  - 新版 `$jp$` 章节支持配置栗子账号密码自动登录（或手填官方 `authorization` 凭证），Token 过期时当次无缝重登并重试。
-  - 内置**自动领取官方广告奖励**开关（默认开启），遇到阅读时长不足提示时自动登记奖励并重试（每日上限与冷却仍受服务端控制）。
-- **丰富的 Mihon 原生体验**：
-  - 热门排行、最新更新、关键词搜索。
-  - 动态拉取远程题材列表（带离线兜底），支持按**分类 / 连载状态 / 题材**组合筛选。
-  - 完整详情元数据、相关推荐（`more_comics`）、URL 深度链接解析、章节封面与单话/番外/单行本分组过滤。
+- **动态域名发现与容灾切换**：启动时通过 DoH（Google / AliDNS）查询加密 DNS TXT 记录自动获取最新接口域名，支持主/备站与自定义域名故障转移。
+- **新版 `$jp$` 图片本地无损解码**：从远程配置 `/app/api/configv3` 动态解析图床域名，默认拦截混淆图床并在本地用 `xorshift32` + GF(2) 高斯消元反解种子无损还原前 64 KiB。
+- **完整阅读与 Mihon 特性支持**：支持旧格式章节免登录探测、账号自动登录与 401 无缝重登、自动领取广告奖励、动态远程题材 + 连载状态 + 类别组合筛选、相关推荐、URL 深度链接与章节封面。
 
 ---
 
-## 首次配置：生成固定签名并配置 GitHub Secrets
+## 维护者指南：固定签名配置与发版流程
 
-为了保证今后每次打包出来的 APK 都能在 Mihon 里**直接覆盖更新**（不会提示「签名冲突」），必须只生成一次 Keystore 并保存到 GitHub Secrets 中。
+<details>
+<summary>点击展开：首次配置固定签名 Secrets 与 GitHub Actions 发版步骤</summary>
 
-### 第 1 步：生成固定签名文件（仅需执行一次）
-
-你可以任选下面两种方式之一生成 `signingkey.jks`：
-
-#### 方式 A：使用本地的 `keytool`（已装 JDK）或在线/Linux 环境
+### 1. 生成固定签名证书（仅需做一次）
 
 ```bash
 keytool -genkeypair -v \
@@ -39,87 +90,41 @@ keytool -genkeypair -v \
   -dname "CN=Lizimh Extension, OU=Mihon, O=Personal, L=Unknown, ST=Unknown, C=CN"
 ```
 
-按提示输入并牢记 **Keystore 密码** 和 **Key 密码**（建议两者设为相同，方便管理）。
-
-> **重要**：请妥善备份 `signingkey.jks` 和密码，切勿提交到 Git 仓库（`.gitignore` 已自动忽略 `*.jks`）。
-
-#### 方式 B：将 `signingkey.jks` 转为 Base64 字符串
+将 `signingkey.jks` 转为 Base64（切勿将 `.jks` 文件提交到仓库，`.gitignore` 已忽略）：
 
 - **Windows PowerShell**：
   ```powershell
   [Convert]::ToBase64String([IO.File]::ReadAllBytes("signingkey.jks")) | Set-Clipboard
   ```
-  执行后 Base64 内容已复制到剪贴板。
-
 - **Linux / macOS**：
   ```bash
   base64 -w 0 signingkey.jks
-  # macOS 使用：base64 -i signingkey.jks | tr -d '\n'
+  # macOS: base64 -i signingkey.jks | tr -d '\n'
   ```
 
-### 第 2 步：在 GitHub 仓库中添加 4 个 Secrets
+### 2. 配置 GitHub Secrets 与权限
 
-打开你的 GitHub 仓库 → **Settings → Secrets and variables → Actions → New repository secret**，依次添加以下 4 项：
+1. 在仓库 **Settings → Secrets and variables → Actions** 添加 4 个 Secrets：
+   - `SIGNING_KEYSTORE_BASE64`：`signingkey.jks` 的 Base64 字符串
+   - `KEY_STORE_PASSWORD`：Keystore 密码
+   - `ALIAS`：密钥别名（如 `lizimh`）
+   - `KEY_PASSWORD`：密钥密码
+2. 在 **Settings → Actions → General → Workflow permissions** 勾选 **Read and write permissions**。
 
-| Secret 名称 | 填写内容 |
-|---|---|
-| `SIGNING_KEYSTORE_BASE64` | 上一步转换得到的 `signingkey.jks` Base64 字符串 |
-| `KEY_STORE_PASSWORD` | 生成 Keystore 时设置的库密码 |
-| `ALIAS` | 密钥别名（例如上例中的 `lizimh`） |
-| `KEY_PASSWORD` | 密钥密码 |
+### 3. 日常校验与发版
 
-### 第 3 步：确认 Actions 写入权限
+工作流位于 [.github/workflows/build-and-release.yml](.github/workflows/build-and-release.yml)：
 
-打开你的 GitHub 仓库 → **Settings → Actions → General → Workflow permissions**，确认已勾选 **Read and write permissions**（用于自动推送 `repo` 分支和创建 GitHub Release）。
+- **推送到 `main` / PR**：自动执行格式检查、编译、Lint 与签名校验，不发布商店索引。
+- **正式发版**：
+  1. 在 [src/zh/lizimh/build.gradle.kts](src/zh/lizimh/build.gradle.kts) 中将 `versionCode` 递增（如 `1` → `2`，对应版本 `1.6.2`）并提交到 `main`。
+  2. 推送对应 `v*` 标签（如 `git tag v1.6.2 && git push origin v1.6.2`），或在 GitHub **Actions → Run workflow** 手动触发。
+  3. CI 会校验 APK 签名指纹与固定 Keystore 一致，自动更新 `repo` 分支（含 `index.min.json`、`repo.json`、APK、图标及 `README.md`）并创建 GitHub Release。
 
----
-
-## 打包与发布流程
-
-本仓库内置 [build-and-release.yml](.github/workflows/build-and-release.yml) 工作流：
-
-1. **日常代码校验**：推送到 `main` 分支或发起 PR 时，自动编译 Release APK 并运行 `spotlessCheck` 和 `lintRelease` 校验，不发布商店索引。
-2. **正式发版（二选一）**：
-   - **手动触发**：在 GitHub 仓库页面进入 **Actions → 编译、签名并发布栗子漫画扩展 → Run workflow**，保持勾选「发布到 repo 分支并创建 GitHub Release」，点击运行。
-   - **标签触发**：先在 [src/zh/lizimh/build.gradle.kts](src/zh/lizimh/build.gradle.kts) 中把 `versionCode` 递增（如 `1` → `2`），提交后推送版本标签：
-     ```bash
-     git tag v1.6.2
-     git push origin v1.6.2
-     ```
-3. **发版安全保障**：正式发布时会强制校验 4 个签名 Secrets 存在，并用 `apksigner` 核对产出的 APK 签名指纹与固定 Keystore 完全一致，绝不误用临时签名发版；校验通过后自动更新独立 `repo` 分支并创建 GitHub Release。
-
----
-
-## 在 Mihon 中订阅安装
-
-首次发版成功后，将以下链接中的 `<你的用户名>/<你的仓库名>` 替换为你的实际 GitHub 仓库路径：
-
-```text
-https://raw.githubusercontent.com/<你的用户名>/<你的仓库名>/repo/index.min.json
-```
-
-安装步骤：
-
-1. 打开 Mihon → **更多 → 设置 → 浏览 → 插件商店**（Extension repos）。
-2. 点击右下角 **添加**，粘贴上面的 `index.min.json` 链接并确认。
-3. 返回 **浏览 → 插件**，下拉刷新，找到 **Lizimh** 并安装。
-4. 首次安装如提示「未受信任」，点击该插件并选择 **信任**；之后每次发版都可在 Mihon 内一键覆盖更新。
-
----
-
-## 扩展内设置说明
-
-在 Mihon 中进入 **浏览 → 中文 → 栗子漫画 → 右上角设置**：
-
-- **自定义域名 / 镜像站点**：默认自动选择并自动故障转移，一般保持默认即可。
-- **用户名（邮箱）与密码**：阅读新版 `$jp$` 章节时填写；仅保存在本机，登录时直连官方 HTTPS 接口。
-- **官方凭证 authorization（选填）**：已有官方 JWT 时可直接填入（优先于账号密码）。
-- **自动领取广告奖励**：默认开启，遇到阅读时长不足提示会自动登记官方奖励并重试。
-- **图片线路**：默认「自动（`$jp$` 走 t2 主力线路并本地无损解码）」；如主力线路波动，可切换为「`$jp$` 走 fmimg 明文直连（备用）」。
-- **章节列表显示**：默认「单话 + 番外」，可按需切换为「全部」或「单行本 + 番外」。
+</details>
 
 ---
 
 ## 免责声明
 
-本项目仅供个人学习与技术研究使用，不托管任何漫画图片或受版权保护的内容，也不收集任何用户账号数据。请遵守所在地法律法规及目标平台使用条款。
+本项目仅供个人学习与技术研究使用，不托管任何漫画图片或受版权保护的内容，也不收集或上传任何用户账号数据。请遵守所在地法律法规及目标平台使用条款。

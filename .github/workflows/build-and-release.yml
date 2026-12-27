@@ -177,6 +177,7 @@ jobs:
             --repo-name "Lizimh Extensions" \
             --repo-short-name "Lizimh" \
             --website "${{ github.server_url }}/${{ github.repository }}" \
+            --repo-slug "${{ github.repository }}" \
             --out-dir repo_dist
 
       - name: 推送最新索引与 APK 到 repo 分支

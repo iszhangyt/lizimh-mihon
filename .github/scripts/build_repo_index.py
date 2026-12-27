@@ -19,6 +19,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--repo-name", default="Lizimh Extensions", help="插件仓库显示名称")
     parser.add_argument("--repo-short-name", default="Lizimh", help="插件仓库简称")
     parser.add_argument("--website", required=True, help="插件仓库主页 URL")
+    parser.add_argument("--repo-slug", default="", help="GitHub 仓库标识（owner/repo），用于生成 repo 分支 README 订阅链接")
     parser.add_argument("--out-dir", required=True, help="输出目录（用于发布到 repo 分支）")
     return parser.parse_args()
 
@@ -109,6 +110,30 @@ def main() -> None:
         json.dumps(repo_meta, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
+
+    repo_slug = args.repo_slug.strip()
+    index_url = (
+        f"https://raw.githubusercontent.com/{repo_slug}/repo/index.min.json"
+        if repo_slug
+        else f"{args.website.rstrip('/')}/raw/repo/index.min.json"
+    )
+    repo_readme = (
+        f"# {args.repo_name}（Mihon 插件商店分支）\n\n"
+        f"本分支由 GitHub Actions 自动生成，用于提供 **Mihon / Komikku** 插件商店订阅与更新。\n\n"
+        f"## 订阅链接\n\n"
+        f"```text\n{index_url}\n```\n\n"
+        f"在 Mihon 中进入 **更多 → 设置 → 浏览 → 插件商店 → 添加**，粘贴上方链接后刷新插件列表即可安装 **Lizimh**。\n\n"
+        f"## 当前发布信息\n\n"
+        f"- **扩展名称**：{ext_name}（栗子漫画）\n"
+        f"- **包名**：`{pkg}`\n"
+        f"- **最新版本**：`v{version_name}`（`versionCode={version_code}`）\n"
+        f"- **APK 文件**：[`apk/{apk_name}`](apk/{apk_name})\n"
+        f"- **固定签名 SHA-256 指纹**：`{fingerprint}`\n\n"
+        f"## 相关链接\n\n"
+        f"- 完整使用说明与源码：[{args.website}]({args.website})\n"
+        f"- 历史版本下载：[GitHub Releases]({args.website.rstrip('/')}/releases)\n"
+    )
+    (out_dir / "README.md").write_text(repo_readme, encoding="utf-8")
 
     github_output = os.environ.get("GITHUB_OUTPUT")
     if github_output:
