@@ -29,14 +29,17 @@ import keiyoushi.utils.stringOrNull
 import keiyoushi.utils.toJsonRequestBody
 import keiyoushi.utils.tryParse
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
@@ -55,6 +58,8 @@ import okhttp3.RequestBody
 import okhttp3.Response
 import okhttp3.ResponseBody.Companion.toResponseBody
 import java.io.IOException
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.random.Random
 import kotlin.time.Clock
 import kotlin.time.Instant
@@ -72,6 +77,9 @@ abstract class Lizimh :
 
     @Volatile
     private var lastObservedCustomApi: String? = null
+
+    @Volatile
+    private var legacyMirrorMigrated: Boolean = false
 
     @Volatile
     private var lastDiscoveryAt: Long = 0L
@@ -101,8 +109,13 @@ abstract class Lizimh :
     @Volatile
     private var lastConfigAttemptAt: Long = 0L
 
+    @Volatile
+    private var configRetryCooldownMs: Long = CONFIG_RETRY_COOLDOWN_MS
+
     private val discoveryMutex = Mutex()
     private val configMutex = Mutex()
+    private val authMutex = Mutex()
+    private val adUnlockMutex = Mutex()
 
     override val supportsFilterFetching = true
 
@@ -126,14 +139,8 @@ abstract class Lizimh :
         addInterceptor(ImageDecodeInterceptor())
     }
 
-    // 应用启动时通过加密 DNS TXT 记录自动发现最新可用的接口域名
-    override suspend fun fetchBaseUrls(client: OkHttpClient): List<String> {
-        val discovered = discoverApiBases(client)
-        if (discovered.isNotEmpty()) {
-            activeApiBase = discovered.first()
-        }
-        return discovered
-    }
+    // 应用启动时通过加密 DNS TXT 记录自动发现最新可用的接口域名（交由框架 CustomUrlPreferences 决定是否更新 baseUrl）
+    override suspend fun fetchBaseUrls(client: OkHttpClient): List<String> = discoverApiBases(client)
 
     override suspend fun fetchFilterData(): JsonElement {
         val data = apiCall("/app/api/configv3", configParams())
@@ -253,7 +260,7 @@ abstract class Lizimh :
         var token: String? = null
         var officialError: Throwable? = null
         try {
-            token = ensureToken(forceRefresh = false)
+            token = ensureToken()
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -267,16 +274,17 @@ abstract class Lizimh :
                 throw e
             } catch (e: ApiAuthException) {
                 officialError = e
-                clearCachedToken()
                 if (hasCredentials()) {
                     try {
-                        val refreshed = ensureToken(forceRefresh = true)
+                        val refreshed = ensureToken(failedToken = token)
                         if (refreshed != null) return officialPages(chapterId, refreshed)
                     } catch (retry: CancellationException) {
                         throw retry
                     } catch (retry: Exception) {
                         officialError = retry
                     }
+                } else {
+                    clearCachedToken()
                 }
             } catch (e: Exception) {
                 officialError = e
@@ -316,28 +324,8 @@ abstract class Lizimh :
     }
 
     override fun setupPreferenceScreen(screen: PreferenceScreen) {
-        // KSP 会自动在此之前插入 Keiyoushi 原生的「自定义域名」配置项
-        ListPreference(screen.context).apply {
-            key = PREF_MIRROR
-            title = "镜像站点"
-            entries = arrayOf(
-                "自动选择（主站 / 自定义优先，失败切换备用）",
-                "主站：mh.lizimh.net",
-                "备用站：cdn.xn--49sp21ev1t.com",
-            )
-            entryValues = arrayOf(PREF_MIRROR_AUTO, PREF_MIRROR_PRIMARY, PREF_MIRROR_BACKUP)
-            summary = "%s"
-            setDefaultValue(PREF_MIRROR_AUTO)
-            setOnPreferenceChangeListener { _, newValue ->
-                activeApiBase = when (newValue) {
-                    PREF_MIRROR_BACKUP -> BACKUP_API
-                    PREF_MIRROR_PRIMARY -> DEFAULT_API
-                    else -> configuredCustomApi() ?: DEFAULT_API
-                }
-                lastDiscoveryAt = 0L
-                true
-            }
-        }.let(screen::addPreference)
+        // KSP 已自动在顶部插入 Keiyoushi 原生「自定义域名」配置项，内部自动发现与主备站容灾与其统一协作
+        migrateLegacyMirrorPreference()
 
         EditTextPreference(screen.context).apply {
             key = PREF_EMAIL
@@ -463,18 +451,24 @@ abstract class Lizimh :
         return "阅读时间" in message || "阅读时长" in message || "观看广告" in message
     }
 
-    // 返回 null 表示解锁成功，返回非空字符串表示具体失败原因
-    private suspend fun autoUnlockReading(token: String): String? {
-        val progress = runCatching {
+    // 返回 null 表示解锁成功，返回非空字符串表示具体失败原因；互斥加锁避免并发预加载重复消耗广告额度
+    private suspend fun autoUnlockReading(token: String): String? = adUnlockMutex.withLock {
+        val progress = try {
             apiCall("/app/api/ad/reward/progress", token = token).parseAs<AdProgressDto>()
-        }.getOrNull() ?: return "查询广告奖励进度失败"
-        if (progress.remainingSeconds > 0L) return null
-        if (progress.remainingCount <= 0) return "今日广告奖励次数已用完"
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: ApiAuthException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        } ?: return@withLock "查询广告奖励进度失败"
+        if (progress.remainingSeconds > 0L) return@withLock null
+        if (progress.remainingCount <= 0) return@withLock "今日广告奖励次数已用完"
 
         val waitSeconds = progress.cooldownUntil - Clock.System.now().epochSeconds
         if (waitSeconds > 0L) {
             if (waitSeconds > MAX_AD_CLAIM_WAIT_SECONDS) {
-                return "奖励冷却中，还需等待 $waitSeconds 秒"
+                return@withLock "奖励冷却中，还需等待 $waitSeconds 秒"
             }
             delay((waitSeconds + 1L) * 1000L)
         }
@@ -483,16 +477,22 @@ abstract class Lizimh :
         val rand = Random.nextInt(10_000_000, 100_000_000)
         val nowMs = Clock.System.now().toEpochMilliseconds()
         val transId = "${nonce}_${rand}_$nowMs"
-        if (!claimAdReward(transId, token)) return "提交广告奖励登记失败"
+        if (!claimAdReward(transId, token)) return@withLock "提交广告奖励登记失败"
 
         repeat(5) { attempt ->
-            val latest = runCatching {
+            val latest = try {
                 apiCall("/app/api/ad/reward/progress", token = token).parseAs<AdProgressDto>()
-            }.getOrNull()
-            if (latest != null && latest.remainingSeconds > 0L) return null
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: ApiAuthException) {
+                throw e
+            } catch (_: Exception) {
+                null
+            }
+            if (latest != null && latest.remainingSeconds > 0L) return@withLock null
             if (attempt < 4) delay(500L)
         }
-        return "奖励未到账，请稍后重试"
+        "奖励未到账，请稍后重试"
     }
 
     private suspend fun claimAdReward(transId: String, token: String): Boolean {
@@ -528,20 +528,25 @@ abstract class Lizimh :
         return false
     }
 
-    private suspend fun ensureToken(forceRefresh: Boolean): String? {
+    // 互斥加锁防并发重复登录；failedToken 非空表示该旧凭证刚触发 401，若其他协程已刷新则直接复用新凭证
+    private suspend fun ensureToken(failedToken: String? = null): String? = authMutex.withLock {
         val manual = normalizeToken(preferences.getString(PREF_TOKEN, "").orEmpty())
-        if (manual.isNotEmpty() && (!forceRefresh || !hasCredentials())) return manual
+        val isManualFailed = failedToken != null && manual == failedToken
+        if (manual.isNotEmpty() && (!isManualFailed || !hasCredentials())) return@withLock manual
 
         val email = preferences.getString(PREF_EMAIL, "").orEmpty().trim()
         val password = preferences.getString(PREF_PASSWORD, "").orEmpty()
-        if (email.isEmpty() || password.isEmpty()) return null
+        if (email.isEmpty() || password.isEmpty()) return@withLock null
 
-        if (!forceRefresh) {
-            val cached = normalizeToken(preferences.getString(PREF_CACHED_TOKEN, "").orEmpty())
-            val cachedEmail = preferences.getString(PREF_CACHED_EMAIL, "").orEmpty()
-            if (cached.isNotEmpty() && cachedEmail == email) return cached
+        val cached = normalizeToken(preferences.getString(PREF_CACHED_TOKEN, "").orEmpty())
+        val cachedEmail = preferences.getString(PREF_CACHED_EMAIL, "").orEmpty()
+        if (cached.isNotEmpty() && cachedEmail == email && cached != failedToken) {
+            return@withLock cached
         }
 
+        if (failedToken != null) {
+            clearCachedToken()
+        }
         val token = login(email, password)
         preferences.edit().apply {
             putString(PREF_CACHED_TOKEN, token)
@@ -551,7 +556,7 @@ abstract class Lizimh :
                 putString(PREF_TOKEN, token)
             }
         }.apply()
-        return token
+        token
     }
 
     private fun clearCachedToken() {
@@ -568,6 +573,25 @@ abstract class Lizimh :
         .replace(TOKEN_PREFIX_REGEX, "")
         .trim()
 
+    // 将旧版「镜像站点」偏好平滑迁移至框架原生「自定义域名」，绝不覆盖用户已保存的自定义域名
+    private fun migrateLegacyMirrorPreference() {
+        if (legacyMirrorMigrated) return
+        legacyMirrorMigrated = true
+        val legacyMirror = preferences.getString(PREF_LEGACY_MIRROR, null) ?: return
+        val editor = preferences.edit().remove(PREF_LEGACY_MIRROR)
+        if (legacyMirror == PREF_MIRROR_BACKUP) {
+            val savedOverride = preferences.getString(PREF_OVERRIDE_BASE_URL, null)
+                ?.trim()
+                ?.trimEnd('/')
+            if (savedOverride.isNullOrEmpty() || savedOverride == DEFAULT_API) {
+                editor.putString(PREF_OVERRIDE_BASE_URL, BACKUP_API)
+                activeApiBase = BACKUP_API
+                lastObservedCustomApi = BACKUP_API
+            }
+        }
+        editor.apply()
+    }
+
     private fun configuredCustomApi(): String? {
         val normalized = baseUrl.trim().trimEnd('/')
         val parsed = normalized.toHttpUrlOrNull() ?: return null
@@ -576,22 +600,15 @@ abstract class Lizimh :
     }
 
     private fun preferredApiBases(): List<String> {
-        val mirror = preferences.getString(PREF_MIRROR, PREF_MIRROR_AUTO) ?: PREF_MIRROR_AUTO
+        migrateLegacyMirrorPreference()
         val custom = configuredCustomApi()
-        // 当用户主动修改了「自定义域名」时，立即刷新 activeApiBase 使其生效，
-        // 平时则优先沿用上次容灾切出的健康 activeApiBase，避免每次请求重复等待失效主站超时
+        // 当用户在「自定义域名」中修改了地址或自动发现更新了地址时，立即同步至 activeApiBase；
+        // 平时优先沿用上次容灾切出的健康 activeApiBase，避免每次请求重复等待失效主站超时
         if (custom != null && custom != lastObservedCustomApi) {
             lastObservedCustomApi = custom
-            if (mirror == PREF_MIRROR_AUTO) {
-                activeApiBase = custom
-            }
+            activeApiBase = custom
         }
-        val ordered = when (mirror) {
-            PREF_MIRROR_PRIMARY -> listOfNotNull(DEFAULT_API, BACKUP_API, custom)
-            PREF_MIRROR_BACKUP -> listOfNotNull(BACKUP_API, DEFAULT_API, custom)
-            else -> listOfNotNull(activeApiBase, custom, DEFAULT_API, BACKUP_API)
-        }
-        return ordered.distinct()
+        return listOfNotNull(activeApiBase, custom, DEFAULT_API, BACKUP_API).distinct()
     }
 
     private suspend fun login(email: String, password: String): String {
@@ -752,22 +769,58 @@ abstract class Lizimh :
             val lockedNow = Clock.System.now().toEpochMilliseconds()
             if (lockedNow - lastDiscoveryAt < DISCOVERY_COOLDOWN_MS) return@withLock null
             lastDiscoveryAt = lockedNow
-            val discovered = discoverApiBases(client)
+            val discovered = withTimeoutOrNull(DISCOVERY_TIMEOUT_MS) {
+                discoverApiBases(client)
+            }.orEmpty()
             discovered.firstOrNull()?.also { activeApiBase = it }
         }
     }
 
-    private suspend fun discoverApiBases(httpClient: OkHttpClient): List<String> {
-        val candidates = mutableListOf<String>()
-        for (name in TXT_NAMES) {
+    // AliDNS 优先 + 四路 DoH 并发查询 + 候选并发验活，拿到首个验证通过的域名后立即取消其余慢查询
+    private suspend fun discoverApiBases(httpClient: OkHttpClient): List<String> = coroutineScope {
+        val winner = CompletableDeferred<String?>()
+        val seen = mutableSetOf<String>()
+        val seenMutex = Mutex()
+        val pending = AtomicInteger(TXT_NAMES.size * DOH_PROVIDERS.size)
+
+        val jobs = buildList {
             for (provider in DOH_PROVIDERS) {
-                for (answer in fetchDohTxt(httpClient, provider, name).orEmpty()) {
-                    val decoded = decodeApiTxt(answer) ?: continue
-                    if (decoded !in candidates) candidates += decoded
+                for (name in TXT_NAMES) {
+                    add(
+                        launch {
+                            try {
+                                val answers = fetchDohTxt(httpClient, provider, name).orEmpty()
+                                for (answer in answers) {
+                                    val decoded = decodeApiTxt(answer) ?: continue
+                                    val isNew = seenMutex.withLock { seen.add(decoded) }
+                                    if (!isNew) continue
+                                    pending.incrementAndGet()
+                                    launch {
+                                        try {
+                                            if (validateApiBase(httpClient, decoded)) {
+                                                winner.complete(decoded)
+                                            }
+                                        } finally {
+                                            if (pending.decrementAndGet() == 0) {
+                                                winner.complete(null)
+                                            }
+                                        }
+                                    }
+                                }
+                            } finally {
+                                if (pending.decrementAndGet() == 0) {
+                                    winner.complete(null)
+                                }
+                            }
+                        },
+                    )
                 }
             }
         }
-        return candidates.filter { validateApiBase(httpClient, it) }
+
+        val resolved = winner.await()
+        jobs.forEach { it.cancel() }
+        listOfNotNull(resolved)
     }
 
     private suspend fun fetchDohTxt(
@@ -845,21 +898,28 @@ abstract class Lizimh :
 
     private fun isValidHttpsBase(value: String): Boolean = HTTPS_BASE_REGEX.matches(value)
 
-    // 从本地缓存恢复上次解析的图片域名，并在每个会话中同步一次远程配置（失败时支持冷却后重试）
+    // 从本地缓存恢复上次解析的图片域名，并在每个会话中同步远程配置（失败或关键域名缺失时按冷却重试）
     private suspend fun ensureImageHosts() {
         loadCachedImageHosts()
         if (imageHostsSynced) return
         val now = Clock.System.now().toEpochMilliseconds()
-        if (now - lastConfigAttemptAt < CONFIG_RETRY_COOLDOWN_MS) return
+        if (now - lastConfigAttemptAt < configRetryCooldownMs) return
 
         configMutex.withLock {
             if (imageHostsSynced) return
             val lockedNow = Clock.System.now().toEpochMilliseconds()
-            if (lockedNow - lastConfigAttemptAt < CONFIG_RETRY_COOLDOWN_MS) return
+            if (lockedNow - lastConfigAttemptAt < configRetryCooldownMs) return
+            val previousAttemptAt = lastConfigAttemptAt
             lastConfigAttemptAt = lockedNow
-            val data = runCatching {
+            val data = try {
                 apiCall("/app/api/configv3", configParams())
-            }.getOrNull() ?: return
+            } catch (e: CancellationException) {
+                // 仅被外部取消时回退冷却时间，不影响下次正常同步
+                lastConfigAttemptAt = previousAttemptAt
+                throw e
+            } catch (_: Exception) {
+                null
+            } ?: return
             applyRemoteConfig(data)
         }
     }
@@ -867,19 +927,19 @@ abstract class Lizimh :
     private fun loadCachedImageHosts() {
         if (imageHostsLoaded) return
         imageHostsLoaded = true
-        preferences.getString(PREF_CACHED_PLAIN_HOST, null)?.takeIf(String::isNotBlank)?.let {
+        preferences.getString(PREF_CACHED_PLAIN_HOST, null)?.let(::normalizeImageBase)?.let {
             plainImageHost = it
             addImageHost(it)
         }
-        preferences.getString(PREF_CACHED_JP_OBFUSCATED_HOST, null)?.takeIf(String::isNotBlank)?.let {
+        preferences.getString(PREF_CACHED_JP_OBFUSCATED_HOST, null)?.let(::normalizeImageBase)?.let {
             jpObfuscatedHost = it
             addImageHost(it)
         }
-        preferences.getString(PREF_CACHED_JP_PLAIN_HOST, null)?.takeIf(String::isNotBlank)?.let {
+        preferences.getString(PREF_CACHED_JP_PLAIN_HOST, null)?.let(::normalizeImageBase)?.let {
             jpPlainImageHost = it
             addImageHost(it)
         }
-        preferences.getString(PREF_CACHED_CF_HOST, null)?.takeIf(String::isNotBlank)?.let {
+        preferences.getString(PREF_CACHED_CF_HOST, null)?.let(::normalizeImageBase)?.let {
             cfImageHost = it
             addImageHost(it)
         }
@@ -900,44 +960,76 @@ abstract class Lizimh :
         val jpPlain = general["new_app_cover_img_domain"]?.stringOrNull?.let(::extractProxySrcHost)
         val cf = script?.let { extractJsDomain(it, CF_DOMAIN_REGEX) }
 
+        val editor = preferences.edit()
+        var parsedCount = 0
+
         plain?.let {
             plainImageHost = it
             addImageHost(it)
+            editor.putString(PREF_CACHED_PLAIN_HOST, it)
+            parsedCount++
         }
         jpObfuscated?.let {
             jpObfuscatedHost = it
             addImageHost(it)
+            editor.putString(PREF_CACHED_JP_OBFUSCATED_HOST, it)
+            parsedCount++
         }
         jpPlain?.let {
             jpPlainImageHost = it
             addImageHost(it)
+            editor.putString(PREF_CACHED_JP_PLAIN_HOST, it)
+            parsedCount++
         }
         cf?.let {
             cfImageHost = it
             addImageHost(it)
+            editor.putString(PREF_CACHED_CF_HOST, it)
+            parsedCount++
         }
 
-        preferences.edit()
-            .putString(PREF_CACHED_PLAIN_HOST, plainImageHost)
-            .putString(PREF_CACHED_JP_OBFUSCATED_HOST, jpObfuscatedHost)
-            .putString(PREF_CACHED_JP_PLAIN_HOST, jpPlainImageHost)
-            .putString(PREF_CACHED_CF_HOST, cfImageHost)
-            .apply()
-        imageHostsSynced = true
+        if (parsedCount > 0) {
+            editor.apply()
+        }
+
+        val hasCoreDomains = plain != null && (jpObfuscated != null || jpPlain != null)
+        if (hasCoreDomains) {
+            imageHostsSynced = true
+            configRetryCooldownMs = CONFIG_RETRY_COOLDOWN_MS
+        } else {
+            // 仅部分解析成功时拉长重试间隔，全失败时按标准冷却重试，避免高频刷配置接口
+            configRetryCooldownMs = if (parsedCount > 0) {
+                CONFIG_PARTIAL_RETRY_COOLDOWN_MS
+            } else {
+                CONFIG_RETRY_COOLDOWN_MS
+            }
+        }
     }
 
     private fun extractProxySrcHost(proxyUrl: String): String? {
         val src = proxyUrl.toHttpUrlOrNull()?.queryParameter("src") ?: return null
-        val url = src.toHttpUrlOrNull() ?: return null
-        // 服务端下发的明文 jp 域名为 http，实测 https 同路径可用，统一升级为 https 避免明文拦截
-        return "https://${url.host}${url.encodedPath.trimEnd('/')}"
+        return normalizeImageBase(src, upgradeDefaultHttpToHttps = true)
     }
 
-    private fun extractJsDomain(script: String, regex: Regex): String? = regex.find(script)
-        ?.groupValues
-        ?.getOrNull(1)
-        ?.trimEnd('/')
-        ?.takeIf(::isValidHttpsBase)
+    private fun extractJsDomain(script: String, regex: Regex): String? {
+        val raw = regex.find(script)?.groupValues?.getOrNull(2) ?: return null
+        return normalizeImageBase(raw, upgradeDefaultHttpToHttps = false)
+    }
+
+    // 校验图片域名合法性，保留非默认端口与路径；默认端口的代理 src 可按需升级为 https，防止将坏值写入缓存
+    private fun normalizeImageBase(rawUrl: String, upgradeDefaultHttpToHttps: Boolean = false): String? {
+        val url = rawUrl.trim().toHttpUrlOrNull() ?: return null
+        if (url.scheme != "https" && url.scheme != "http") return null
+        if (url.username.isNotEmpty() || url.password.isNotEmpty()) return null
+        if (url.query != null || url.fragment != null) return null
+        if (!IMAGE_HOST_REGEX.matches(url.host)) return null
+        val isDefaultPort = (url.scheme == "http" && url.port == 80) ||
+            (url.scheme == "https" && url.port == 443)
+        val scheme = if (upgradeDefaultHttpToHttps && isDefaultPort) "https" else url.scheme
+        val portSuffix = if (isDefaultPort) "" else ":${url.port}"
+        val path = url.encodedPath.trimEnd('/')
+        return "$scheme://${url.host}$portSuffix$path"
+    }
 
     private fun addImageHost(base: String) {
         val host = base.toHttpUrlOrNull()?.host ?: return
@@ -999,7 +1091,7 @@ abstract class Lizimh :
         cfImageHost.toHttpUrlOrNull()?.host?.let(::add)
     }
 
-    // 针对旧格式无 $jp$ 章节，使用 Range: bytes=0-0 并发探测完整页数
+    // 针对旧格式无 $jp$ 章节，优先使用 0 字节 HEAD（必要时降级小范围字节头校验）并发探测并只返回确认存在页
     private suspend fun probeLegacyPages(directory: String, extension: String): List<String> {
         var lineError: Throwable? = null
         val hosts = linkedSetOf(plainImageHost, jpPlainImageHost)
@@ -1020,6 +1112,11 @@ abstract class Lizimh :
     }
 
     private suspend fun probeOnHost(host: String, directory: String, extension: String): List<String>? {
+        val state = ProbeState(
+            semaphore = Semaphore(PROBE_CONCURRENCY),
+            budget = AtomicInteger(MAX_PROBE_REQUESTS),
+            skipHead = AtomicBoolean(false),
+        )
         val grid = buildList {
             var page = 1
             while (page < MAX_PROBE_PAGES) {
@@ -1028,25 +1125,23 @@ abstract class Lizimh :
             }
             add(MAX_PROBE_PAGES)
         }
-        val gridResult = probeBatch(grid.map { legacyPageUrl(host, directory, it, extension) })
-        var lastGridOk = 0
-        for (index in grid.indices) {
-            if (gridResult[index]) {
-                lastGridOk = grid[index]
-            } else if (lastGridOk > 0) {
-                break
-            }
+
+        val gridKnown = mutableMapOf<Int, Boolean>()
+        probePagesInto(host, directory, extension, grid, gridKnown, state)
+        // 取全部网格中最大的命中页，避免中间某个网格点缺页时提前截断后续所有页
+        val lastGridOk = grid.lastOrNull { gridKnown[it] == true } ?: 0
+        if (lastGridOk > 0) {
+            return probeOnHostExt(host, directory, extension, lastGridOk, gridKnown, state)
         }
-        if (lastGridOk == 0) {
-            val head = (1..10).toList()
-            for (candidate in linkedSetOf(extension, "jpg", "webp", "png", "jpeg")) {
-                val result = probeBatch(head.map { legacyPageUrl(host, directory, it, candidate) })
-                val first = head.firstOrNull { result[it - 1] } ?: continue
-                return probeOnHostExt(host, directory, candidate, first)
-            }
-            return null
+
+        val head = (1..10).toList()
+        for (candidate in linkedSetOf(extension, "jpg", "webp", "png", "jpeg")) {
+            val headKnown = if (candidate == extension) gridKnown else mutableMapOf()
+            probePagesInto(host, directory, candidate, head, headKnown, state)
+            val anchor = head.lastOrNull { headKnown[it] == true } ?: continue
+            return probeOnHostExt(host, directory, candidate, anchor, headKnown, state)
         }
-        return probeOnHostExt(host, directory, extension, lastGridOk)
+        return null
     }
 
     private suspend fun probeOnHostExt(
@@ -1054,33 +1149,63 @@ abstract class Lizimh :
         directory: String,
         extension: String,
         anchor: Int,
+        known: MutableMap<Int, Boolean>,
+        state: ProbeState,
     ): List<String>? {
-        fun url(page: Int) = legacyPageUrl(host, directory, page, extension)
-
         var last = anchor
         val inner = ((anchor + 1)..minOf(anchor + PROBE_STEP - 1, MAX_PROBE_PAGES)).toList()
         if (inner.isNotEmpty()) {
-            val result = probeBatch(inner.map(::url))
-            inner.forEachIndexed { index, page -> if (result[index]) last = page }
-        }
-        for (guard in 0 until 40) {
-            if (last >= MAX_PROBE_PAGES) break
-            val result = probeBatch(listOf(url(last + 1), url(last + 2)))
-            when {
-                result[0] -> last += 1
-                result[1] -> last += 2
-                else -> break
-            }
-        }
-        if (last >= MAX_PROBE_PAGES && imageExists(url(MAX_PROBE_PAGES + 1))) {
-            throw IOException("该章节超过 $MAX_PROBE_PAGES 页，请登录官方账号读取完整清单")
+            probePagesInto(host, directory, extension, inner, known, state)
+            inner.forEach { page -> if (known[page] == true && page > last) last = page }
         }
 
-        val headMax = minOf(10, last)
-        val head = (1..headMax).toList()
-        val headResult = probeBatch(head.map(::url))
-        val first = head.firstOrNull { headResult[it - 1] } ?: return null
-        return (first..last).map(::url)
+        // 向后探测尾部边界，允许连续缺 1~2 页，连续 3 页均缺失时判定到达章节末尾
+        while (last < MAX_PROBE_PAGES) {
+            val probeNext = ((last + 1)..minOf(last + PROBE_TAIL_GAP, MAX_PROBE_PAGES)).toList()
+            if (probeNext.isEmpty()) break
+            probePagesInto(host, directory, extension, probeNext, known, state)
+            val nextHit = probeNext.lastOrNull { known[it] == true } ?: break
+            last = nextHit
+        }
+
+        if (last >= MAX_PROBE_PAGES) {
+            val overflow = imageExists(legacyPageUrl(host, directory, MAX_PROBE_PAGES + 1, extension), state)
+            if (overflow) {
+                throw IOException("该章节超过 $MAX_PROBE_PAGES 页，请登录官方账号读取完整清单")
+            }
+        }
+
+        // 补查 1..last 中尚未探测的页码，确保返回列表只包含真实存在的页、剔除中间缺失页
+        val remaining = (1..last).filter { it !in known }
+        if (remaining.isNotEmpty()) {
+            probePagesInto(host, directory, extension, remaining, known, state)
+        }
+
+        val existing = (1..last).filter { known[it] == true }
+        if (existing.isEmpty()) return null
+        return existing.map { legacyPageUrl(host, directory, it, extension) }
+    }
+
+    private suspend fun probePagesInto(
+        host: String,
+        directory: String,
+        extension: String,
+        pages: List<Int>,
+        known: MutableMap<Int, Boolean>,
+        state: ProbeState,
+    ) {
+        val pending = pages.filter { it !in known }.distinct()
+        if (pending.isEmpty()) return
+        val results = coroutineScope {
+            pending.map { page ->
+                async {
+                    state.semaphore.withPermit {
+                        page to imageExists(legacyPageUrl(host, directory, page, extension), state)
+                    }
+                }
+            }.awaitAll()
+        }
+        results.forEach { (page, exists) -> known[page] = exists }
     }
 
     private fun legacyPageUrl(
@@ -1090,36 +1215,94 @@ abstract class Lizimh :
         extension: String,
     ): String = "${host.trimEnd('/')}$directory/$page.$extension"
 
-    private suspend fun probeBatch(urls: List<String>): List<Boolean> = coroutineScope {
-        val semaphore = Semaphore(6)
-        urls.map { url ->
-            async { semaphore.withPermit { imageExists(url) } }
-        }.awaitAll()
+    private suspend fun imageExists(url: String, state: ProbeState): Boolean {
+        if (state.skipHead.get()) {
+            return imageExistsByHeaderProbe(url, state)
+        }
+        if (state.budget.decrementAndGet() < 0) {
+            throw IOException("旧格式章节探测请求超过上限，请登录官方账号读取完整清单")
+        }
+        val headRequest = Request.Builder()
+            .url(url)
+            .head()
+            .header("User-Agent", IMAGE_USER_AGENT)
+            .header("Referer", IMAGE_REFERER)
+            .build()
+        val headResult: Boolean? = try {
+            client.call(headRequest, ensureSuccess = false).use { response ->
+                when {
+                    response.code == 404 || response.code == 410 -> false
+                    response.code == 405 || response.code == 501 -> {
+                        state.skipHead.set(true)
+                        null
+                    }
+                    response.code == 403 || response.code == 429 || response.code >= 500 -> {
+                        throw LineException("图片线路返回 HTTP ${response.code}")
+                    }
+                    response.code != 200 -> throw LineException("图片线路返回 HTTP ${response.code}")
+                    else -> {
+                        val contentType = response.header("Content-Type").orEmpty().lowercase()
+                        val contentLength = response.header("Content-Length")?.toLongOrNull()
+                        when {
+                            contentType.startsWith("image/") -> contentLength == null || contentLength > 0L
+                            isNonImageContentType(contentType) -> false
+                            // 无 Content-Type 或 application/octet-stream 时，后续页直接采样首字节避免每页双请求
+                            else -> {
+                                state.skipHead.set(true)
+                                null
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: LineException) {
+            throw e
+        } catch (e: IOException) {
+            throw LineException("图片线路连接失败：${e.message ?: e.javaClass.simpleName}")
+        }
+        return headResult ?: imageExistsByHeaderProbe(url, state)
     }
 
-    private suspend fun imageExists(url: String): Boolean {
-        val request = Request.Builder()
+    // 仅在 HEAD 不可用或 Content-Type 不明确（如 octet-stream）时，采样前 16 字节校验图片魔数并立即关闭流
+    private suspend fun imageExistsByHeaderProbe(url: String, state: ProbeState): Boolean {
+        if (state.budget.decrementAndGet() < 0) {
+            throw IOException("旧格式章节探测请求超过上限，请登录官方账号读取完整清单")
+        }
+        val rangeRequest = Request.Builder()
             .url(url)
             .header("User-Agent", IMAGE_USER_AGENT)
             .header("Referer", IMAGE_REFERER)
-            .header("Range", "bytes=0-0")
+            .header("Range", "bytes=0-15")
             .build()
         return try {
-            client.call(request, ensureSuccess = false).use { response ->
-                if (response.code == 404 || response.code == 410) return false
-                if (response.code == 403 || response.code == 429 || response.code >= 500) {
-                    throw LineException("图片线路返回 HTTP ${response.code}")
+            client.call(rangeRequest, ensureSuccess = false).use { response ->
+                when {
+                    response.code == 404 || response.code == 410 || response.code == 416 -> false
+                    response.code == 403 || response.code == 429 || response.code >= 500 -> {
+                        throw LineException("图片线路返回 HTTP ${response.code}")
+                    }
+                    response.code != 200 && response.code != 206 -> {
+                        throw LineException("图片线路返回 HTTP ${response.code}")
+                    }
+                    else -> {
+                        val contentType = response.header("Content-Type").orEmpty().lowercase()
+                        if (isNonImageContentType(contentType)) return@use false
+                        val source = response.body.source()
+                        source.request(16L)
+                        val count = minOf(source.buffer.size, 16L).toInt()
+                        if (count <= 0) return@use false
+                        val sample = source.readByteArray(count.toLong())
+                        if (ImageDecoder.isValidImageHeader(sample)) return@use true
+                        if (response.code == 206 && contentType.startsWith("image/")) {
+                            val total = CONTENT_RANGE_REGEX.find(response.header("Content-Range").orEmpty())
+                                ?.groupValues?.getOrNull(1)?.toLongOrNull()
+                            return@use total == null || total > 0L
+                        }
+                        false
+                    }
                 }
-                if (response.code != 200 && response.code != 206) {
-                    throw LineException("图片线路返回 HTTP ${response.code}")
-                }
-                val type = response.header("Content-Type").orEmpty()
-                if (type.isNotEmpty() && !type.startsWith("image/", ignoreCase = true)) return false
-                val range = CONTENT_RANGE_REGEX.find(response.header("Content-Range").orEmpty())
-                val size = range?.groupValues?.get(1)?.toLongOrNull()
-                    ?: response.header("Content-Length")?.toLongOrNull()
-                    ?: 0L
-                size > 128L
             }
         } catch (e: CancellationException) {
             throw e
@@ -1129,6 +1312,11 @@ abstract class Lizimh :
             throw LineException("图片线路连接失败：${e.message ?: e.javaClass.simpleName}")
         }
     }
+
+    private fun isNonImageContentType(contentType: String): Boolean = contentType.startsWith("text/") ||
+        contentType.startsWith("application/json") ||
+        contentType.startsWith("application/xml") ||
+        contentType.startsWith("application/xhtml")
 
     private fun parseChapterDate(value: JsonElement?): Long {
         val primitive = value as? JsonPrimitive ?: return 0L
@@ -1245,6 +1433,12 @@ abstract class Lizimh :
         }
     }
 
+    private class ProbeState(
+        val semaphore: Semaphore,
+        val budget: AtomicInteger,
+        val skipHead: AtomicBoolean,
+    )
+
     private class ParsedImage(
         val path: String,
         val jp: Boolean,
@@ -1297,18 +1491,22 @@ abstract class Lizimh :
         )
 
         private val TXT_NAMES = listOf("adnet.lizimh.com", "adnet.lizi.lat")
-        private val DOH_PROVIDERS = listOf("https://dns.google/resolve", "https://dns.alidns.com/resolve")
+        private val DOH_PROVIDERS = listOf("https://dns.alidns.com/resolve", "https://dns.google/resolve")
         private const val DISCOVERY_COOLDOWN_MS = 30_000L
-        private const val CONFIG_RETRY_COOLDOWN_MS = 30_000L
+        private const val DISCOVERY_TIMEOUT_MS = 10_000L
+        private const val CONFIG_RETRY_COOLDOWN_MS = 60_000L
+        private const val CONFIG_PARTIAL_RETRY_COOLDOWN_MS = 300_000L
         private const val MAX_AD_CLAIM_WAIT_SECONDS = 70L
 
         private const val PAGE_SIZE = 15
         private const val MAX_PROBE_PAGES = 600
         private const val PROBE_STEP = 25
+        private const val PROBE_CONCURRENCY = 6
+        private const val PROBE_TAIL_GAP = 3
+        private const val MAX_PROBE_REQUESTS = 800
 
-        private const val PREF_MIRROR = "api_mirror"
-        private const val PREF_MIRROR_AUTO = "auto"
-        private const val PREF_MIRROR_PRIMARY = "primary"
+        private const val PREF_OVERRIDE_BASE_URL = "overrideBaseUrl"
+        private const val PREF_LEGACY_MIRROR = "api_mirror"
         private const val PREF_MIRROR_BACKUP = "backup"
 
         private const val PREF_EMAIL = "official_email"
@@ -1337,6 +1535,10 @@ abstract class Lizimh :
             """^https://(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,63}$""",
             RegexOption.IGNORE_CASE,
         )
+        private val IMAGE_HOST_REGEX = Regex(
+            """^(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z0-9-]{2,63}$|^(?:\d{1,3}\.){3}\d{1,3}$""",
+            RegexOption.IGNORE_CASE,
+        )
         private val BASE64_REGEX = Regex("""^[A-Za-z0-9+/]+={0,2}$""")
         private val IMAGE_MARKER_REGEX = Regex("""^\${'$'}jp\${'$'}(cf)?""")
         private val ABSOLUTE_URL_REGEX = Regex("""^https?://""", RegexOption.IGNORE_CASE)
@@ -1344,8 +1546,8 @@ abstract class Lizimh :
         private val CONTENT_RANGE_REGEX = Regex("""/(\d+)\s*$""")
         private val TOKEN_PREFIX_REGEX = Regex("""^(?:jwt:\s*|Bearer\s+)""", RegexOption.IGNORE_CASE)
         private val TXT_STRIP_REGEX = Regex("""["'\s]""")
-        private val MEDIA_DOMAIN_REGEX = Regex("""MEDIA_DOMAIN\s*=\s*"(https://[^"]+)"""")
-        private val R2_DOMAIN_REGEX = Regex("""R2_PUBLIC\s*=\s*"(https://[^"]+)"""")
-        private val CF_DOMAIN_REGEX = Regex("""CF_DOMAIN\s*=\s*"(https://[^"]+)"""")
+        private val MEDIA_DOMAIN_REGEX = Regex("""MEDIA_DOMAIN\s*=\s*(['"])(https?://[^'"]+)\1""", RegexOption.IGNORE_CASE)
+        private val R2_DOMAIN_REGEX = Regex("""R2_PUBLIC\s*=\s*(['"])(https?://[^'"]+)\1""", RegexOption.IGNORE_CASE)
+        private val CF_DOMAIN_REGEX = Regex("""CF_DOMAIN\s*=\s*(['"])(https?://[^'"]+)\1""", RegexOption.IGNORE_CASE)
     }
 }

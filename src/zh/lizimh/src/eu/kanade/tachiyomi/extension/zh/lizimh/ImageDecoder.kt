@@ -72,11 +72,24 @@ internal object ImageDecoder {
     )
 
     /**
-     * 尝试解码混淆后的图片字节；若已是明文图片或无法验证文件头则返回 null。
+     * 尝试解码混淆后的图片字节（仅解码前 65536 字节，其余明文原样保留）。
+     *
+     * 采用两级本地解码策略（外层拦截器提供第三级 fmimg 明文兜底）：
+     * 1. 若响应头提供了非零种子，优先使用头种子解码并校验文件头；
+     * 2. 若无头种子或头种子解码失败，则回退按已知图片头逐字节反解 32 位种子。
+     * 若已是明文图片或两种方式均失败则返回 null。
      */
     fun decode(bytes: ByteArray, headerSeed: Long?): ByteArray? {
         if (bytes.size < 16 || isValidImageHeader(bytes)) return null
-        val seed = headerSeed?.toInt() ?: recoverSeed(bytes) ?: return null
+        if (headerSeed != null && headerSeed != 0L) {
+            decodeWithSeed(bytes, headerSeed.toInt())?.let { return it }
+        }
+        val recoveredSeed = recoverSeed(bytes) ?: return null
+        return decodeWithSeed(bytes, recoveredSeed)
+    }
+
+    private fun decodeWithSeed(bytes: ByteArray, seed: Int): ByteArray? {
+        if (seed == 0) return null
         val out = bytes.copyOf()
         var state = seed
         val limit = minOf(bytes.size, OBFUSCATED_BYTES)
