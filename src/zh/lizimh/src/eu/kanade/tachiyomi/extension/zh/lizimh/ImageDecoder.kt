@@ -10,7 +10,7 @@ package eu.kanade.tachiyomi.extension.zh.lizimh
  */
 internal object ImageDecoder {
 
-    private const val OBFUSCATED_BYTES = 65536
+    const val OBFUSCATED_BYTES = 65536
 
     // 常见图片格式的已知明文文件头（字节偏移 -> 期望字节值）
     private val KNOWN_HEADERS = listOf(
@@ -89,15 +89,25 @@ internal object ImageDecoder {
     }
 
     private fun decodeWithSeed(bytes: ByteArray, seed: Int): ByteArray? {
-        if (seed == 0) return null
+        if (seed == 0 || bytes.size < 16) return null
+        // 先仅试解前 16 字节校验魔数，头种子错误时避免无谓分配与异或
+        val head = ByteArray(16)
+        var headState = seed
+        for (i in head.indices) {
+            headState = xorshift32(headState)
+            head[i] = (bytes[i].toInt() xor (headState and 0xFF)).toByte()
+        }
+        if (!isValidImageHeader(head)) return null
+
         val out = bytes.copyOf()
-        var state = seed
+        head.copyInto(out)
+        var state = headState
         val limit = minOf(bytes.size, OBFUSCATED_BYTES)
-        for (i in 0 until limit) {
+        for (i in head.size until limit) {
             state = xorshift32(state)
             out[i] = (bytes[i].toInt() xor (state and 0xFF)).toByte()
         }
-        return if (isValidImageHeader(out)) out else null
+        return out
     }
 
     private fun xorshift32(value: Int): Int {

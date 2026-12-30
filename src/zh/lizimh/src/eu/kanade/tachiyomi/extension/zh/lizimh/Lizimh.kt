@@ -52,11 +52,17 @@ import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Interceptor
+import okhttp3.MediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody
 import okhttp3.Response
-import okhttp3.ResponseBody.Companion.toResponseBody
+import okhttp3.ResponseBody.Companion.asResponseBody
+import okio.Buffer
+import okio.BufferedSource
+import okio.Source
+import okio.Timeout
+import okio.buffer
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -1069,7 +1075,7 @@ abstract class Lizimh :
                     else -> jpObfuscatedHost
                 }
                 addImageHost(targetHost)
-                return targetHost.trimEnd('/') + parsed.encodedPath
+                return buildImageUrl(targetHost, parsed)
             }
             addImageHost(absolute)
             return absolute
@@ -1083,6 +1089,12 @@ abstract class Lizimh :
         }
         addImageHost(host)
         return host.trimEnd('/') + image.path
+    }
+
+    // 换域名或兜底拼图时保留原 encodedPath 与 encodedQuery，避免重复编码且不携带 fragment
+    private fun buildImageUrl(baseHost: String, originalUrl: HttpUrl): String {
+        val query = originalUrl.encodedQuery?.takeIf(String::isNotEmpty)?.let { "?$it" }.orEmpty()
+        return baseHost.trimEnd('/') + originalUrl.encodedPath + query
     }
 
     private fun currentObfuscatedHosts(): Set<String> = buildSet {
@@ -1352,7 +1364,7 @@ abstract class Lizimh :
         }
     }
 
-    // 拦截混淆图床（如 t2.yuhao.asia）的响应并在本地无损还原前 64 KiB
+    // 拦截混淆图床（如 t2.yuhao.asia）的响应，仅缓冲并无损还原前 64 KiB，剩余明文部分流式转发
     private inner class ImageDecodeInterceptor : Interceptor {
         override fun intercept(chain: Interceptor.Chain): Response {
             loadCachedImageHosts()
@@ -1364,46 +1376,52 @@ abstract class Lizimh :
             val fullRequest = request.newBuilder().removeHeader("Range").build()
             val response = chain.proceed(fullRequest)
             if (!response.isSuccessful) return response
+
             val body = response.body
             val contentType = body.contentType()
-            val bytes = body.bytes()
+            val contentLength = if (response.code == 200) body.contentLength() else -1L
+            val upstream = body.source()
+            return try {
+                val prefix = readPrefix(upstream, ImageDecoder.OBFUSCATED_BYTES)
 
-            // 已是明文图片直接返回
-            if (ImageDecoder.isValidImageHeader(bytes)) {
-                return response.newBuilder()
-                    .code(200)
-                    .removeHeader("Content-Range")
-                    .removeHeader("Content-Length")
-                    .body(bytes.toResponseBody(contentType))
-                    .build()
+                // 已是明文图片直接流式拼回返回
+                if (ImageDecoder.isValidImageHeader(prefix)) {
+                    return buildPrefixedResponse(response, prefix, upstream, contentType, contentLength)
+                }
+
+                // 响应头种子优先 -> 失败则文件头逐字节反解；仅处理前 64 KiB，不污染原始 prefix
+                val headerSeed = response.header("x-image-enc-seed")?.toLongOrNull()
+                    ?: response.header("x-amz-meta-image-enc-seed")?.toLongOrNull()
+                val decodedPrefix = ImageDecoder.decode(prefix, headerSeed)
+                if (decodedPrefix != null) {
+                    return buildPrefixedResponse(response, decodedPrefix, upstream, contentType, contentLength)
+                }
+
+                // 所有候选反解均失败时，改从明文域名（fmimg）同路径及 query 流式兜底取图并校验文件头
+                val fallback = fetchPlainImageFallback(chain, request.url)
+                if (fallback != null) {
+                    runCatching { response.close() }
+                    return fallback
+                }
+
+                // 兜底也失败时返回未改动的原始响应流
+                buildPrefixedResponse(
+                    original = response,
+                    prefix = prefix,
+                    remainder = upstream,
+                    contentType = contentType,
+                    contentLength = contentLength,
+                    forceCode200 = false,
+                )
+            } catch (e: Throwable) {
+                response.close()
+                throw e
             }
-
-            // 优先使用响应头下发的种子，缺失时按候选格式反解
-            val headerSeed = response.header("x-image-enc-seed")?.toLongOrNull()
-                ?: response.header("x-amz-meta-image-enc-seed")?.toLongOrNull()
-            val decoded = ImageDecoder.decode(bytes, headerSeed)
-            if (decoded != null) {
-                return response.newBuilder()
-                    .code(200)
-                    .removeHeader("Content-Range")
-                    .removeHeader("Content-Length")
-                    .body(decoded.toResponseBody(contentType))
-                    .build()
-            }
-
-            // 所有候选反解均失败时，改从明文域名（fmimg）同路径兜底取图并校验文件头
-            val fallback = fetchPlainImageFallback(chain, request.url.encodedPath)
-            if (fallback != null) return fallback
-
-            return response.newBuilder()
-                .removeHeader("Content-Length")
-                .body(bytes.toResponseBody(contentType))
-                .build()
         }
 
-        private fun fetchPlainImageFallback(chain: Interceptor.Chain, encodedPath: String): Response? {
+        private fun fetchPlainImageFallback(chain: Interceptor.Chain, originalUrl: HttpUrl): Response? {
             for (host in linkedSetOf(jpPlainImageHost, DEFAULT_JP_PLAIN_IMAGE_HOST)) {
-                val fallbackUrl = "${host.trimEnd('/')}$encodedPath".toHttpUrlOrNull() ?: continue
+                val fallbackUrl = buildImageUrl(host, originalUrl).toHttpUrlOrNull() ?: continue
                 val fallbackRequest = Request.Builder()
                     .url(fallbackUrl)
                     .header("User-Agent", IMAGE_USER_AGENT)
@@ -1417,19 +1435,96 @@ abstract class Lizimh :
                     }
                     val fallbackBody = fallbackResponse.body
                     val fallbackContentType = fallbackBody.contentType()
-                    val fallbackBytes = fallbackBody.bytes()
-                    if (!ImageDecoder.isValidImageHeader(fallbackBytes)) continue
-                    return fallbackResponse.newBuilder()
-                        .code(200)
-                        .removeHeader("Content-Range")
-                        .removeHeader("Content-Length")
-                        .body(fallbackBytes.toResponseBody(fallbackContentType))
-                        .build()
+                    val fallbackContentLength = if (fallbackResponse.code == 200) fallbackBody.contentLength() else -1L
+                    val fallbackSource = fallbackBody.source()
+                    val head = try {
+                        readPrefix(fallbackSource, FALLBACK_HEADER_BYTES)
+                    } catch (e: Throwable) {
+                        fallbackResponse.close()
+                        throw e
+                    }
+                    if (!ImageDecoder.isValidImageHeader(head)) {
+                        fallbackResponse.close()
+                        continue
+                    }
+                    return buildPrefixedResponse(
+                        original = fallbackResponse,
+                        prefix = head,
+                        remainder = fallbackSource,
+                        contentType = fallbackContentType,
+                        contentLength = fallbackContentLength,
+                    )
                 } catch (_: IOException) {
                     // 继续尝试下一个明文备用域名
                 }
             }
             return null
+        }
+
+        private fun readPrefix(source: BufferedSource, maxBytes: Int): ByteArray {
+            val buffer = Buffer()
+            while (buffer.size < maxBytes) {
+                val read = source.read(buffer, maxBytes - buffer.size)
+                if (read == -1L) break
+            }
+            return buffer.readByteArray()
+        }
+
+        private fun buildPrefixedResponse(
+            original: Response,
+            prefix: ByteArray,
+            remainder: BufferedSource,
+            contentType: MediaType?,
+            contentLength: Long,
+            forceCode200: Boolean = true,
+        ): Response {
+            val streamBody = PrefixSource(prefix, remainder)
+                .buffer()
+                .asResponseBody(contentType, contentLength)
+            return original.newBuilder()
+                .apply {
+                    if (forceCode200) {
+                        code(200)
+                        removeHeader("Content-Range")
+                    }
+                    if (contentLength >= 0L) {
+                        header("Content-Length", contentLength.toString())
+                    } else {
+                        removeHeader("Content-Length")
+                    }
+                }
+                .body(streamBody)
+                .build()
+        }
+    }
+
+    // 将已缓冲的前段字节（已解码头或校验头）与剩余网络流无缝拼接，并在关闭时释放底层响应流
+    private class PrefixSource(
+        private val prefix: ByteArray,
+        private val remainder: BufferedSource,
+    ) : Source {
+        private var offset = 0
+        private var closed = false
+
+        override fun read(sink: Buffer, byteCount: Long): Long {
+            require(byteCount >= 0L) { "byteCount < 0: $byteCount" }
+            check(!closed) { "closed" }
+            if (byteCount == 0L) return 0L
+            if (offset < prefix.size) {
+                val toCopy = minOf(byteCount, (prefix.size - offset).toLong()).toInt()
+                sink.write(prefix, offset, toCopy)
+                offset += toCopy
+                return toCopy.toLong()
+            }
+            return remainder.read(sink, byteCount)
+        }
+
+        override fun timeout(): Timeout = remainder.timeout()
+
+        override fun close() {
+            if (closed) return
+            closed = true
+            remainder.close()
         }
     }
 
@@ -1504,6 +1599,7 @@ abstract class Lizimh :
         private const val PROBE_CONCURRENCY = 6
         private const val PROBE_TAIL_GAP = 3
         private const val MAX_PROBE_REQUESTS = 800
+        private const val FALLBACK_HEADER_BYTES = 16
 
         private const val PREF_OVERRIDE_BASE_URL = "overrideBaseUrl"
         private const val PREF_LEGACY_MIRROR = "api_mirror"
