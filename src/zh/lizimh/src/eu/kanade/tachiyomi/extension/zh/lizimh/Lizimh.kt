@@ -60,7 +60,6 @@ import okhttp3.Response
 import okhttp3.ResponseBody.Companion.asResponseBody
 import okio.Buffer
 import okio.BufferedSource
-import okio.Source
 import okio.Timeout
 import okio.buffer
 import java.io.IOException
@@ -1502,7 +1501,7 @@ abstract class Lizimh :
     private class PrefixSource(
         private val prefix: ByteArray,
         private val remainder: BufferedSource,
-    ) : Source {
+    ) : okio.Source {
         private var offset = 0
         private var closed = false
 
