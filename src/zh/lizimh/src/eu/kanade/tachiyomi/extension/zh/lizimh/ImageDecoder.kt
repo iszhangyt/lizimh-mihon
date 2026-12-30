@@ -4,13 +4,22 @@ package eu.kanade.tachiyomi.extension.zh.lizimh
  * 栗子漫画新版图片混淆（imgio-fast-obfuscation-v7）本地解码器。
  *
  * 混淆算法使用 xorshift32（移位 13 / 17 / 5）生成伪随机字节流，
- * 将每步状态的低 8 位与图片前 65536 字节异或，其余部分保持明文。
- * 若响应头下发了种子则直接使用；未下发时利用常见图片文件头在 GF(2) 上
- * 列 32 元线性方程组并通过高斯消元精确反解 32 位初始种子。
+ * 将每步状态的低 8 位与图片前 min(encBytes, 文件长) 字节（默认 65536）异或，其余部分保持明文。
+ * 种子获取按优先级依次尝试：
+ * 1. 响应头下发种子；
+ * 2. 官方同款 FNV-1a-32 本地推导种子（基于 version + scheme + path[?query]）；
+ * 3. 利用已知图片文件头在 GF(2) 上高斯消元反解 32 位种子（防服务端升级算法/改常量）。
+ * 每一步解码后均须通过已知图片格式全部头字节逐一校验，全部失败时返回 null 交由外层走 fmimg 明文兜底。
  */
 internal object ImageDecoder {
 
     const val OBFUSCATED_BYTES = 65536
+
+    private const val DEFAULT_VERSION = "v7"
+    private const val OBFUSCATION_SCHEME = "imgio-fast-obfuscation-v7"
+    private const val FNV1A_OFFSET_BASIS = 0x811C9DC5L
+    private const val FNV1A_PRIME = 0x01000193
+    private const val ZERO_SEED_FALLBACK = 0x9E3779B9L
 
     // 常见图片格式的已知明文文件头（字节偏移 -> 期望字节值）
     private val KNOWN_HEADERS = listOf(
@@ -72,42 +81,72 @@ internal object ImageDecoder {
     )
 
     /**
-     * 尝试解码混淆后的图片字节（仅解码前 65536 字节，其余明文原样保留）。
-     *
-     * 采用两级本地解码策略（外层拦截器提供第三级 fmimg 明文兜底）：
-     * 1. 若响应头提供了非零种子，优先使用头种子解码并校验文件头；
-     * 2. 若无头种子或头种子解码失败，则回退按已知图片头逐字节反解 32 位种子。
-     * 若已是明文图片或两种方式均失败则返回 null。
+     * 按官方 FNV-1a-32 公式从规范化路径（path + 可选 ?query，不含域名和 fragment）本地推导 32 位种子。
      */
-    fun decode(bytes: ByteArray, headerSeed: Long?): ByteArray? {
-        if (bytes.size < 16 || isValidImageHeader(bytes)) return null
-        if (headerSeed != null && headerSeed != 0L) {
-            decodeWithSeed(bytes, headerSeed.toInt())?.let { return it }
+    fun deriveSeed(normalizedPathAndQuery: String, version: String? = null): Int {
+        val effectiveVersion = version?.trim()?.takeIf(String::isNotEmpty) ?: DEFAULT_VERSION
+        val payload = "$effectiveVersion\n$OBFUSCATION_SCHEME\n$normalizedPathAndQuery".encodeToByteArray()
+        var hash = FNV1A_OFFSET_BASIS.toInt()
+        for (byte in payload) {
+            hash = hash xor (byte.toInt() and 0xFF)
+            hash *= FNV1A_PRIME
         }
-        val recoveredSeed = recoverSeed(bytes) ?: return null
-        return decodeWithSeed(bytes, recoveredSeed)
+        return if (hash == 0) ZERO_SEED_FALLBACK.toInt() else hash
     }
 
-    private fun decodeWithSeed(bytes: ByteArray, seed: Int): ByteArray? {
+    /**
+     * 尝试解码混淆后的图片字节（仅解码前 min(maxBytes, bytes.size) 字节，其余明文原样保留）。
+     *
+     * 采用三级本地解码回退（外层拦截器提供第四级 fmimg 明文兜底）：
+     * 1. 响应头提供的非零种子；
+     * 2. 官方本地 FNV-1a-32 推导种子；
+     * 3. 已知图片文件头 GF(2) 反解种子。
+     * 每一步解码均须匹配已知格式的全部头字节（非仅验魔数）；已是明文图片或全部失败则返回 null。
+     */
+    fun decode(
+        bytes: ByteArray,
+        headerSeed: Long? = null,
+        derivedSeed: Int? = null,
+        maxBytes: Int = OBFUSCATED_BYTES,
+    ): ByteArray? {
+        if (bytes.size < 16 || isValidImageHeader(bytes)) return null
+        val limit = minOf(bytes.size, maxBytes.coerceAtLeast(16))
+        val headerSeedInt = headerSeed?.takeIf { it != 0L }?.toInt()
+        if (headerSeedInt != null && headerSeedInt != 0) {
+            decodeWithSeed(bytes, headerSeedInt, limit)?.let { return it }
+        }
+        if (derivedSeed != null && derivedSeed != 0 && derivedSeed != headerSeedInt) {
+            decodeWithSeed(bytes, derivedSeed, limit)?.let { return it }
+        }
+        val recoveredSeed = recoverSeed(bytes) ?: return null
+        return decodeWithSeed(bytes, recoveredSeed, limit)
+    }
+
+    private fun decodeWithSeed(bytes: ByteArray, seed: Int, limit: Int): ByteArray? {
         if (seed == 0 || bytes.size < 16) return null
-        // 先仅试解前 16 字节校验魔数，头种子错误时避免无谓分配与异或
+        // 先仅试解前 16 字节并逐一校验全部已知格式头字节，失败时快速退出且不污染原数组
         val head = ByteArray(16)
         var headState = seed
         for (i in head.indices) {
             headState = xorshift32(headState)
             head[i] = (bytes[i].toInt() xor (headState and 0xFF)).toByte()
         }
-        if (!isValidImageHeader(head)) return null
+        if (!matchesKnownHeader(head)) return null
 
         val out = bytes.copyOf()
         head.copyInto(out)
         var state = headState
-        val limit = minOf(bytes.size, OBFUSCATED_BYTES)
         for (i in head.size until limit) {
             state = xorshift32(state)
             out[i] = (bytes[i].toInt() xor (state and 0xFF)).toByte()
         }
         return out
+    }
+
+    private fun matchesKnownHeader(head: ByteArray): Boolean = KNOWN_HEADERS.any { known ->
+        known.all { (offset, expected) ->
+            offset < head.size && (head[offset].toInt() and 0xFF) == expected
+        }
     }
 
     private fun xorshift32(value: Int): Int {

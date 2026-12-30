@@ -1090,11 +1090,18 @@ abstract class Lizimh :
         return host.trimEnd('/') + image.path
     }
 
-    // 换域名或兜底拼图时保留原 encodedPath 与 encodedQuery，避免重复编码且不携带 fragment
-    private fun buildImageUrl(baseHost: String, originalUrl: HttpUrl): String {
-        val query = originalUrl.encodedQuery?.takeIf(String::isNotEmpty)?.let { "?$it" }.orEmpty()
-        return baseHost.trimEnd('/') + originalUrl.encodedPath + query
+    // 构造规范化的路径与查询串（含 path 与可选 ?query，不含域名与 fragment，避免重复编码）
+    private fun normalizedPathAndQuery(url: HttpUrl): String {
+        val path = url.encodedPath.ifEmpty { "/" }
+        val query = url.encodedQuery?.takeIf(String::isNotEmpty)?.let { "?$it" }.orEmpty()
+        return path + query
     }
+
+    // 换域名或兜底拼图时保留原 encodedPath 与 encodedQuery，避免重复编码且不携带 fragment
+    private fun buildImageUrl(
+        baseHost: String,
+        originalUrl: HttpUrl,
+    ): String = baseHost.trimEnd('/') + normalizedPathAndQuery(originalUrl)
 
     private fun currentObfuscatedHosts(): Set<String> = buildSet {
         addAll(OBFUSCATED_IMAGE_HOSTS)
@@ -1379,19 +1386,33 @@ abstract class Lizimh :
             val body = response.body
             val contentType = body.contentType()
             val contentLength = if (response.code == 200) body.contentLength() else -1L
+            val rawEncBytes = response.header("x-image-enc-bytes")
+                ?: response.header("x-amz-meta-image-enc-bytes")
+            val encBytes = rawEncBytes?.toIntOrNull()
+                ?.takeIf { it > 0 }
+                ?.coerceIn(16, MAX_OBFUSCATED_BYTES)
+                ?: ImageDecoder.OBFUSCATED_BYTES
             val upstream = body.source()
             return try {
-                val prefix = readPrefix(upstream, ImageDecoder.OBFUSCATED_BYTES)
+                val prefix = readPrefix(upstream, encBytes)
 
                 // 已是明文图片直接流式拼回返回
                 if (ImageDecoder.isValidImageHeader(prefix)) {
                     return buildPrefixedResponse(response, prefix, upstream, contentType, contentLength)
                 }
 
-                // 响应头种子优先 -> 失败则文件头逐字节反解；仅处理前 64 KiB，不污染原始 prefix
+                // 种子优先级：响应头种子 -> 本地 FNV-1a-32 推导种子 -> 文件头 GF(2) 反解；仅处理前段不污染原始 prefix
                 val headerSeed = response.header("x-image-enc-seed")?.toLongOrNull()
                     ?: response.header("x-amz-meta-image-enc-seed")?.toLongOrNull()
-                val decodedPrefix = ImageDecoder.decode(prefix, headerSeed)
+                val encVersion = response.header("x-image-enc-version")
+                    ?: response.header("x-amz-meta-image-enc-version")
+                val derivedSeed = ImageDecoder.deriveSeed(normalizedPathAndQuery(request.url), encVersion)
+                val decodedPrefix = ImageDecoder.decode(
+                    bytes = prefix,
+                    headerSeed = headerSeed,
+                    derivedSeed = derivedSeed,
+                    maxBytes = encBytes,
+                )
                 if (decodedPrefix != null) {
                     return buildPrefixedResponse(response, decodedPrefix, upstream, contentType, contentLength)
                 }
@@ -1599,6 +1620,7 @@ abstract class Lizimh :
         private const val PROBE_TAIL_GAP = 3
         private const val MAX_PROBE_REQUESTS = 800
         private const val FALLBACK_HEADER_BYTES = 16
+        private const val MAX_OBFUSCATED_BYTES = 1024 * 1024
 
         private const val PREF_OVERRIDE_BASE_URL = "overrideBaseUrl"
         private const val PREF_LEGACY_MIRROR = "api_mirror"
