@@ -14,8 +14,8 @@ https://raw.githubusercontent.com/iszhangyt/lizimh-mihon/repo/index.min.json
 
 - **扩展名称**：Lizimh（栗子漫画）
 - **包名**：`eu.kanade.tachiyomi.extension.zh.lizimh`
-- **最新版本**：`v1.6.4`（`versionCode=106004`）
-- **APK 文件**：[`apk/tachiyomi-zh.lizimh-v1.6.4.apk`](apk/tachiyomi-zh.lizimh-v1.6.4.apk)
+- **最新版本**：`v1.6.5`（`versionCode=106005`）
+- **APK 文件**：[`apk/tachiyomi-zh.lizimh-v1.6.5.apk`](apk/tachiyomi-zh.lizimh-v1.6.5.apk)
 - **固定签名 SHA-256 指纹**：`99afbc40d76aa7c99ae0550a4da943c15246bcbe0f726a61bb0262c55d46f372`
 
 ## 相关链接
