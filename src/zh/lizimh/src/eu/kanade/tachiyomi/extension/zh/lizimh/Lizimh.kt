@@ -85,13 +85,13 @@ abstract class Lizimh :
     private var activeApiBase: String = DEFAULT_API
 
     @Volatile
-    private var lastObservedCustomApi: String? = null
-
-    @Volatile
-    private var legacyMirrorMigrated: Boolean = false
+    private var apiBasesLoaded: Boolean = false
 
     @Volatile
     private var lastDiscoveryAt: Long = 0L
+
+    @Volatile
+    private var lastDiscoverySucceededAt: Long = 0L
 
     // 图片域名均由 /app/api/configv3 动态下发，以下常量仅在首次拉取前作兜底
     @Volatile
@@ -156,9 +156,6 @@ abstract class Lizimh :
         addInterceptor(ImageDecodeInterceptor())
     }
 
-    // 应用启动时通过加密 DNS TXT 记录自动发现最新可用的接口域名（交由框架 CustomUrlPreferences 决定是否更新 baseUrl）
-    override suspend fun fetchBaseUrls(client: OkHttpClient): List<String> = discoverApiBases(client)
-
     override suspend fun fetchFilterData(): JsonElement {
         val data = apiCall("/app/api/configv3", configParams())
         applyRemoteConfig(data)
@@ -206,13 +203,11 @@ abstract class Lizimh :
     }
 
     override suspend fun getMangaByUrl(url: HttpUrl): SManga? {
+        loadApiBaseState()
         val knownHosts = buildSet {
             add("lizimh.com")
             add("www.lizimh.com")
-            DEFAULT_API.toHttpUrlOrNull()?.host?.let(::add)
-            BACKUP_API.toHttpUrlOrNull()?.host?.let(::add)
-            baseUrl.toHttpUrlOrNull()?.host?.let(::add)
-            activeApiBase.toHttpUrlOrNull()?.host?.let(::add)
+            availableApiHosts().mapNotNull { it.toHttpUrlOrNull()?.host }.forEach(::add)
         }
         if (url.host !in knownHosts) return null
         val id = url.queryParameter("id")
@@ -341,8 +336,7 @@ abstract class Lizimh :
     }
 
     override fun setupPreferenceScreen(screen: PreferenceScreen) {
-        // KSP 已自动在顶部插入 Keiyoushi 原生「自定义域名」配置项，内部自动发现与主备站容灾与其统一协作
-        migrateLegacyMirrorPreference()
+        loadApiBaseState()
         loadCachedImageHosts()
 
         EditTextPreference(screen.context).apply {
@@ -388,13 +382,13 @@ abstract class Lizimh :
         }.let(screen::addPreference)
 
         // 四个核心域名设置：默认均由程序按服务端响应自动选择，其余选项根据服务端最新响应动态加载
-        val customApi = configuredCustomApi()
+        val discoveredApiSet = loadDiscoveredApiBases().toSet()
         val apiOptions = availableApiHosts().map { host ->
-            val tag = when (host) {
-                DEFAULT_API -> "默认主站"
-                BACKUP_API -> "备用站"
-                customApi -> "自定义"
-                else -> "DoH 发现"
+            val tag = when {
+                host == DEFAULT_API -> "默认主站"
+                host == BACKUP_API -> "备用站"
+                host in discoveredApiSet -> "DoH 发现"
+                else -> "已保存"
             }
             host to "$host（$tag）"
         }
@@ -406,7 +400,7 @@ abstract class Lizimh :
             dynamicOptions = apiOptions,
             onChanged = { selected ->
                 activeApiBase = if (selected == PREF_HOST_AUTO) {
-                    configuredCustomApi() ?: DEFAULT_API
+                    loadDiscoveredApiBases().firstOrNull() ?: DEFAULT_API
                 } else {
                     selected
                 }
@@ -712,30 +706,48 @@ abstract class Lizimh :
         .replace(TOKEN_PREFIX_REGEX, "")
         .trim()
 
-    // 将旧版「镜像站点」偏好平滑迁移至框架原生「自定义域名」，绝不覆盖用户已保存的自定义域名
-    private fun migrateLegacyMirrorPreference() {
-        if (legacyMirrorMigrated) return
-        legacyMirrorMigrated = true
-        val legacyMirror = preferences.getString(PREF_LEGACY_MIRROR, null) ?: return
-        val editor = preferences.edit().remove(PREF_LEGACY_MIRROR)
-        if (legacyMirror == PREF_MIRROR_BACKUP) {
-            val savedOverride = preferences.getString(PREF_OVERRIDE_BASE_URL, null)
-                ?.trim()
-                ?.trimEnd('/')
-            if (savedOverride.isNullOrEmpty() || savedOverride == DEFAULT_API) {
-                editor.putString(PREF_OVERRIDE_BASE_URL, BACKUP_API)
-                activeApiBase = BACKUP_API
-                lastObservedCustomApi = BACKUP_API
+    // 加载持久化的 DoH 发现域名，并将旧版「镜像站点」或原「自定义基础 URL」平滑迁移至「接口域名（API）」
+    private fun loadApiBaseState() {
+        if (apiBasesLoaded) return
+        apiBasesLoaded = true
+        val legacyMirror = preferences.getString(PREF_LEGACY_MIRROR, null)
+        val rawLegacyCustom = preferences.getString(PREF_OVERRIDE_BASE_URL, null)
+        val legacyCustom = rawLegacyCustom
+            ?.trim()
+            ?.trimEnd('/')
+            ?.takeIf { raw ->
+                val parsed = raw.toHttpUrlOrNull()
+                parsed != null && (parsed.scheme == "https" || parsed.scheme == "http")
+            }
+        val currentMode = preferences.getString(PREF_API_HOST_MODE, PREF_HOST_AUTO)?.trim().orEmpty()
+        val editor = preferences.edit()
+        var dirty = false
+        if (legacyMirror != null) {
+            editor.remove(PREF_LEGACY_MIRROR)
+            dirty = true
+        }
+        if (rawLegacyCustom != null) {
+            editor.remove(PREF_OVERRIDE_BASE_URL)
+            dirty = true
+        }
+        if (currentMode.isEmpty() || currentMode == PREF_HOST_AUTO) {
+            val migrated = when {
+                legacyCustom != null && legacyCustom != DEFAULT_API -> legacyCustom
+                legacyMirror == PREF_MIRROR_BACKUP -> BACKUP_API
+                else -> null
+            }
+            if (migrated != null) {
+                editor.putString(PREF_API_HOST_MODE, migrated)
+                activeApiBase = migrated
+                dirty = true
             }
         }
-        editor.apply()
-    }
-
-    private fun configuredCustomApi(): String? {
-        val normalized = baseUrl.trim().trimEnd('/')
-        val parsed = normalized.toHttpUrlOrNull() ?: return null
-        if (parsed.scheme != "https" && parsed.scheme != "http") return null
-        return normalized
+        if (dirty) {
+            editor.apply()
+        }
+        if (activeApiBase == DEFAULT_API) {
+            loadDiscoveredApiBases().firstOrNull()?.let { activeApiBase = it }
+        }
     }
 
     private fun selectedApiOverride(): String? {
@@ -748,13 +760,9 @@ abstract class Lizimh :
     }
 
     private fun autoApiBase(): String {
-        val custom = configuredCustomApi()
-        if (custom != null && custom != lastObservedCustomApi) {
-            lastObservedCustomApi = custom
-            activeApiBase = custom
-        }
+        loadApiBaseState()
         if (selectedApiOverride() != null) {
-            return custom ?: DEFAULT_API
+            return loadDiscoveredApiBases().firstOrNull() ?: DEFAULT_API
         }
         return activeApiBase
     }
@@ -779,7 +787,6 @@ abstract class Lizimh :
 
     private fun availableApiHosts(): List<String> = buildList {
         addAll(loadDiscoveredApiBases())
-        configuredCustomApi()?.let(::add)
         add(activeApiBase)
         add(DEFAULT_API)
         add(BACKUP_API)
@@ -788,21 +795,14 @@ abstract class Lizimh :
         .distinct()
 
     private fun preferredApiBases(): List<String> {
-        migrateLegacyMirrorPreference()
-        val custom = configuredCustomApi()
-        // 当用户在「自定义域名」中修改了地址或自动发现更新了地址时，立即同步至 activeApiBase；
-        // 平时优先沿用上次容灾切出的健康 activeApiBase，避免每次请求重复等待失效主站超时
-        if (custom != null && custom != lastObservedCustomApi) {
-            lastObservedCustomApi = custom
-            activeApiBase = custom
-        }
-        return listOfNotNull(
-            selectedApiOverride(),
-            activeApiBase,
-            custom,
-            DEFAULT_API,
-            BACKUP_API,
-        ).distinct()
+        loadApiBaseState()
+        return buildList {
+            selectedApiOverride()?.let(::add)
+            add(activeApiBase)
+            addAll(loadDiscoveredApiBases())
+            add(DEFAULT_API)
+            add(BACKUP_API)
+        }.distinct()
     }
 
     private suspend fun login(email: String, password: String): String {
@@ -956,17 +956,28 @@ abstract class Lizimh :
         "appsign256" to APP_SIGNATURE,
     )
 
-    private suspend fun discoverApiWithCooldown(): String? {
+    private suspend fun discoverApiWithCooldown(timeoutMs: Long = DISCOVERY_TIMEOUT_MS): String? {
         val now = Clock.System.now().toEpochMilliseconds()
         if (now - lastDiscoveryAt < DISCOVERY_COOLDOWN_MS) return null
         return discoveryMutex.withLock {
             val lockedNow = Clock.System.now().toEpochMilliseconds()
             if (lockedNow - lastDiscoveryAt < DISCOVERY_COOLDOWN_MS) return@withLock null
+            val previousDiscoveryAt = lastDiscoveryAt
             lastDiscoveryAt = lockedNow
-            val discovered = withTimeoutOrNull(DISCOVERY_TIMEOUT_MS) {
-                discoverApiBases(client)
-            }.orEmpty()
-            discovered.firstOrNull()?.also { activeApiBase = it }
+            val discovered = try {
+                withTimeoutOrNull(timeoutMs) {
+                    discoverApiBases(client)
+                }.orEmpty()
+            } catch (e: CancellationException) {
+                lastDiscoveryAt = previousDiscoveryAt
+                throw e
+            }
+            discovered.firstOrNull()?.also {
+                lastDiscoverySucceededAt = lockedNow
+                if (selectedApiOverride() == null) {
+                    activeApiBase = it
+                }
+            }
         }
     }
 
@@ -1093,30 +1104,41 @@ abstract class Lizimh :
 
     private fun isValidHttpsBase(value: String): Boolean = HTTPS_BASE_REGEX.matches(value)
 
-    // 从本地缓存恢复上次解析的图片域名，并按 TTL 定期同步远程配置（失败时短退避重试，避免长期停留在过期缓存）
+    // 从本地缓存恢复上次解析的图片域名，并按 TTL 定期同步远程配置与 DoH 接口域名
     private suspend fun ensureImageHosts() {
+        loadApiBaseState()
         loadCachedImageHosts()
         val now = Clock.System.now().toEpochMilliseconds()
-        if (lastConfigSyncedAt > 0L && now - lastConfigSyncedAt < CONFIG_SYNC_TTL_MS) return
-        if (now - lastConfigAttemptAt < configRetryCooldownMs) return
-
-        configMutex.withLock {
-            val lockedNow = Clock.System.now().toEpochMilliseconds()
-            if (lastConfigSyncedAt > 0L && lockedNow - lastConfigSyncedAt < CONFIG_SYNC_TTL_MS) return
-            if (lockedNow - lastConfigAttemptAt < configRetryCooldownMs) return
-            val previousAttemptAt = lastConfigAttemptAt
-            lastConfigAttemptAt = lockedNow
-            val data = try {
-                apiCall("/app/api/configv3", configParams())
-            } catch (e: CancellationException) {
-                // 仅被外部取消时回退冷却时间，不影响下次正常同步
-                lastConfigAttemptAt = previousAttemptAt
-                throw e
-            } catch (_: Exception) {
-                configRetryCooldownMs = (configRetryCooldownMs * 2L).coerceAtMost(CONFIG_RETRY_COOLDOWN_MS)
-                null
-            } ?: return
-            applyRemoteConfig(data)
+        val needConfigSync = (lastConfigSyncedAt == 0L || now - lastConfigSyncedAt >= CONFIG_SYNC_TTL_MS) &&
+            now - lastConfigAttemptAt >= configRetryCooldownMs
+        if (needConfigSync) {
+            configMutex.withLock {
+                val lockedNow = Clock.System.now().toEpochMilliseconds()
+                if (lastConfigSyncedAt > 0L && lockedNow - lastConfigSyncedAt < CONFIG_SYNC_TTL_MS) return@withLock
+                if (lockedNow - lastConfigAttemptAt < configRetryCooldownMs) return@withLock
+                val previousAttemptAt = lastConfigAttemptAt
+                lastConfigAttemptAt = lockedNow
+                val data = try {
+                    apiCall("/app/api/configv3", configParams())
+                } catch (e: CancellationException) {
+                    // 仅被外部取消时回退冷却时间，不影响下次正常同步
+                    lastConfigAttemptAt = previousAttemptAt
+                    throw e
+                } catch (_: Exception) {
+                    configRetryCooldownMs = (configRetryCooldownMs * 2L).coerceAtMost(CONFIG_RETRY_COOLDOWN_MS)
+                    null
+                }
+                if (data != null) {
+                    applyRemoteConfig(data)
+                }
+            }
+        }
+        // 仅在远程配置已同步成功（网络通畅）时按 6 小时 TTL 定期通过 DoH 刷新最新接口域名，短超时保护不卡首屏
+        val afterSync = Clock.System.now().toEpochMilliseconds()
+        if (lastConfigSyncedAt > 0L &&
+            (lastDiscoverySucceededAt == 0L || afterSync - lastDiscoverySucceededAt >= CONFIG_SYNC_TTL_MS)
+        ) {
+            discoverApiWithCooldown(PROACTIVE_DISCOVERY_TIMEOUT_MS)
         }
     }
 
@@ -2185,6 +2207,7 @@ abstract class Lizimh :
         private val DOH_HOSTS = setOf("dns.alidns.com", "dns.google")
         private const val DISCOVERY_COOLDOWN_MS = 30_000L
         private const val DISCOVERY_TIMEOUT_MS = 10_000L
+        private const val PROACTIVE_DISCOVERY_TIMEOUT_MS = 3_000L
         private const val CONFIG_SYNC_TTL_MS = 6L * 60L * 60L * 1000L
         private const val CONFIG_FAIL_INITIAL_COOLDOWN_MS = 15_000L
         private const val CONFIG_RETRY_COOLDOWN_MS = 60_000L

@@ -6,15 +6,13 @@ plugins {
 
 keiyoushi {
     name = "Lizimh"
-    versionCode = 6
+    versionCode = 7
     contentWarning = ContentWarning.NSFW
 
     source {
         name = "栗子漫画"
         lang = "zh"
-        baseUrl {
-            custom("https://mh.lizimh.net")
-        }
+        baseUrl = "https://mh.lizimh.net"
         versionId = 1
     }
 }
