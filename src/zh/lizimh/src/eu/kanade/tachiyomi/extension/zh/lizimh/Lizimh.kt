@@ -42,11 +42,14 @@ import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
+import kotlinx.serialization.json.put
 import okhttp3.Headers
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
@@ -63,6 +66,7 @@ import okio.BufferedSource
 import okio.Timeout
 import okio.buffer
 import java.io.IOException
+import java.net.UnknownServiceException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.random.Random
@@ -89,7 +93,7 @@ abstract class Lizimh :
     @Volatile
     private var lastDiscoveryAt: Long = 0L
 
-    // 图片域名均由 /app/api/configv3 下发，以下常量仅在首次拉取前作兜底
+    // 图片域名均由 /app/api/configv3 动态下发，以下常量仅在首次拉取前作兜底
     @Volatile
     private var plainImageHost: String = DEFAULT_PLAIN_IMAGE_HOST
 
@@ -103,24 +107,31 @@ abstract class Lizimh :
     private var cfImageHost: String = DEFAULT_CF_IMAGE_HOST
 
     @Volatile
+    private var activeGeneratorLines: List<GeneratorLine> = emptyList()
+
+    @Volatile
+    private var extraObfuscatedHosts: Set<String> = emptySet()
+
+    @Volatile
     private var imageHosts: Set<String> = BUILTIN_IMAGE_HOSTS
 
     @Volatile
     private var imageHostsLoaded: Boolean = false
 
     @Volatile
-    private var imageHostsSynced: Boolean = false
+    private var lastConfigSyncedAt: Long = 0L
 
     @Volatile
     private var lastConfigAttemptAt: Long = 0L
 
     @Volatile
-    private var configRetryCooldownMs: Long = CONFIG_RETRY_COOLDOWN_MS
+    private var configRetryCooldownMs: Long = CONFIG_FAIL_INITIAL_COOLDOWN_MS
 
     private val discoveryMutex = Mutex()
     private val configMutex = Mutex()
     private val authMutex = Mutex()
     private val adUnlockMutex = Mutex()
+    private val blockingConfigRefreshLock = Any()
 
     override val supportsFilterFetching = true
 
@@ -141,6 +152,7 @@ abstract class Lizimh :
 
     override fun OkHttpClient.Builder.configureClient(): OkHttpClient.Builder = apply {
         addInterceptor(ImageRequestHeaderInterceptor())
+        addInterceptor(ImageFallbackInterceptor())
         addInterceptor(ImageDecodeInterceptor())
     }
 
@@ -228,7 +240,7 @@ abstract class Lizimh :
         }.ifEmpty { detail.chapters }
 
         val mapped = filtered.map { chapter ->
-            chapter.type to chapter.toSChapter(::resolveImageUrl, ::parseChapterDate)
+            chapter.type to chapter.toSChapter(::resolveChapterImageUrl, ::parseChapterDate)
         }
         // 按章节类型分组排序（单话 -> 番外 -> 单行本），避免单行本/番外的序号穿插到单话中间
         val typePriority = mapOf(1 to 0, 2 to 1, 3 to 2)
@@ -331,6 +343,7 @@ abstract class Lizimh :
     override fun setupPreferenceScreen(screen: PreferenceScreen) {
         // KSP 已自动在顶部插入 Keiyoushi 原生「自定义域名」配置项，内部自动发现与主备站容灾与其统一协作
         migrateLegacyMirrorPreference()
+        loadCachedImageHosts()
 
         EditTextPreference(screen.context).apply {
             key = PREF_EMAIL
@@ -374,18 +387,92 @@ abstract class Lizimh :
             setDefaultValue(true)
         }.let(screen::addPreference)
 
-        ListPreference(screen.context).apply {
-            key = PREF_IMAGE_HOST
-            title = "图片线路"
-            summary = "%s"
-            entries = arrayOf(
-                "自动（\$jp\$ 走 t2 主力线路并本地无损解码）",
-                "\$jp\$ 走 fmimg 明文直连（备用）",
-                "强制全部走普通图片域名（排障用）",
-            )
-            entryValues = arrayOf(PREF_IMAGE_AUTO, PREF_IMAGE_FMIMG, PREF_IMAGE_MEDIA)
-            setDefaultValue(PREF_IMAGE_AUTO)
-        }.let(screen::addPreference)
+        // 四个核心域名设置：默认均由程序按服务端响应自动选择，其余选项根据服务端最新响应动态加载
+        val customApi = configuredCustomApi()
+        val apiOptions = availableApiHosts().map { host ->
+            val tag = when (host) {
+                DEFAULT_API -> "默认主站"
+                BACKUP_API -> "备用站"
+                customApi -> "自定义"
+                else -> "DoH 发现"
+            }
+            host to "$host（$tag）"
+        }
+        addDynamicHostPreference(
+            screen = screen,
+            prefKey = PREF_API_HOST_MODE,
+            prefTitle = "接口域名（API）",
+            autoLabel = "自动（当前：${autoApiBase()}）",
+            dynamicOptions = apiOptions,
+            onChanged = { selected ->
+                activeApiBase = if (selected == PREF_HOST_AUTO) {
+                    configuredCustomApi() ?: DEFAULT_API
+                } else {
+                    selected
+                }
+            },
+        )
+
+        val coverOptions = buildList {
+            add(plainImageHost to "$plainImageHost（服务端封面 pic_domain）")
+            add(jpPlainImageHost to "$jpPlainImageHost（服务端明文备用）")
+            activeGeneratorLines.forEach { line ->
+                add(line.url to "${line.url}（${line.displayLabel()}）")
+            }
+            add(jpObfuscatedHost to "$jpObfuscatedHost（章节主力）")
+        }
+        addDynamicHostPreference(
+            screen = screen,
+            prefKey = PREF_COVER_HOST_MODE,
+            prefTitle = "封面图片域名",
+            autoLabel = "自动（当前：$plainImageHost）",
+            dynamicOptions = coverOptions,
+            onChanged = { selected ->
+                if (selected != PREF_HOST_AUTO) addImageHost(selected)
+            },
+        )
+
+        val chapterOptions = buildList {
+            if (activeGeneratorLines.isNotEmpty()) {
+                activeGeneratorLines.forEach { line ->
+                    add(line.url to "${line.displayLabel()} · ${line.url}")
+                }
+            } else {
+                add(jpObfuscatedHost to "默认章节线路 · $jpObfuscatedHost")
+            }
+            add(PREF_IMAGE_FMIMG to "明文直连 · $jpPlainImageHost")
+            add(PREF_IMAGE_MEDIA to "封面域名 · $plainImageHost（排障用）")
+        }
+        addDynamicHostPreference(
+            screen = screen,
+            prefKey = PREF_IMAGE_HOST,
+            prefTitle = "章节图片域名",
+            autoLabel = "自动（当前：$jpObfuscatedHost）",
+            dynamicOptions = chapterOptions,
+            onChanged = { selected ->
+                if (selected != PREF_IMAGE_AUTO && selected != PREF_IMAGE_FMIMG && selected != PREF_IMAGE_MEDIA) {
+                    addImageHost(selected)
+                }
+            },
+        )
+
+        val fallbackOptions = buildList {
+            add(jpPlainImageHost to "$jpPlainImageHost（服务端明文备用）")
+            add(plainImageHost to "$plainImageHost（服务端封面 pic_domain）")
+            activeGeneratorLines.filter { !it.encrypt }.forEach { line ->
+                add(line.url to "${line.url}（${line.displayLabel()}）")
+            }
+        }
+        addDynamicHostPreference(
+            screen = screen,
+            prefKey = PREF_FALLBACK_HOST_MODE,
+            prefTitle = "明文兜底域名",
+            autoLabel = "自动（当前：$jpPlainImageHost）",
+            dynamicOptions = fallbackOptions,
+            onChanged = { selected ->
+                if (selected != PREF_HOST_AUTO) addImageHost(selected)
+            },
+        )
 
         ListPreference(screen.context).apply {
             key = PREF_CHAPTER_MODE
@@ -402,6 +489,53 @@ abstract class Lizimh :
                 PREF_CHAPTER_MODE_VOLUME,
             )
             setDefaultValue(PREF_CHAPTER_MODE_CHAPTER)
+        }.let(screen::addPreference)
+    }
+
+    private fun addDynamicHostPreference(
+        screen: PreferenceScreen,
+        prefKey: String,
+        prefTitle: String,
+        autoLabel: String,
+        dynamicOptions: List<Pair<String, String>>,
+        onChanged: ((String) -> Unit)? = null,
+    ) {
+        val options = buildList {
+            add(PREF_HOST_AUTO to autoLabel)
+            val seen = mutableSetOf(PREF_HOST_AUTO)
+            for ((value, label) in dynamicOptions) {
+                if (value.isNotBlank() && seen.add(value)) {
+                    add(value to label)
+                }
+            }
+            val saved = preferences.getString(prefKey, PREF_HOST_AUTO)?.trim().orEmpty()
+            if (saved.isNotEmpty() && seen.add(saved)) {
+                add(saved to "$saved（已保存，服务端当前未下发）")
+            }
+        }
+        val optionValues = options.map { it.first }
+        val optionEntries = options.map { it.second }
+        val current = preferences.getString(prefKey, PREF_HOST_AUTO)?.trim()
+            ?.takeIf(String::isNotEmpty)
+            ?: PREF_HOST_AUTO
+
+        ListPreference(screen.context).apply {
+            key = prefKey
+            title = prefTitle
+            entries = optionEntries.toTypedArray()
+            entryValues = optionValues.toTypedArray()
+            setDefaultValue(PREF_HOST_AUTO)
+            val updateSummary: (String) -> Unit = { selected ->
+                val idx = optionValues.indexOf(selected)
+                summary = if (idx >= 0) optionEntries[idx] else selected
+            }
+            updateSummary(current)
+            setOnPreferenceChangeListener { _, newValue ->
+                val next = (newValue as? String)?.trim().orEmpty().ifEmpty { PREF_HOST_AUTO }
+                updateSummary(next)
+                onChanged?.invoke(next)
+                true
+            }
         }.let(screen::addPreference)
     }
 
@@ -444,7 +578,7 @@ abstract class Lizimh :
             }
             apiCall("/app/api/chapter/v3/$chapterId", token = token).parseAs<ChapterPagesDto>()
         }
-        val pages = data.pics.mapNotNull(::resolveImageUrl).filter(String::isNotBlank)
+        val pages = data.pics.mapNotNull(::resolveChapterImageUrl).filter(String::isNotBlank)
         if (pages.isEmpty()) {
             throw ApiBusinessException("官方接口未返回图片清单，该章节可能需要 VIP 或尚未解锁")
         }
@@ -604,6 +738,55 @@ abstract class Lizimh :
         return normalized
     }
 
+    private fun selectedApiOverride(): String? {
+        val raw = preferences.getString(PREF_API_HOST_MODE, PREF_HOST_AUTO)?.trim().orEmpty()
+        if (raw.isEmpty() || raw == PREF_HOST_AUTO) return null
+        val normalized = raw.trimEnd('/')
+        val parsed = normalized.toHttpUrlOrNull() ?: return null
+        if (parsed.scheme != "https" && parsed.scheme != "http") return null
+        return normalized
+    }
+
+    private fun autoApiBase(): String {
+        val custom = configuredCustomApi()
+        if (custom != null && custom != lastObservedCustomApi) {
+            lastObservedCustomApi = custom
+            activeApiBase = custom
+        }
+        if (selectedApiOverride() != null) {
+            return custom ?: DEFAULT_API
+        }
+        return activeApiBase
+    }
+
+    private fun loadDiscoveredApiBases(): List<String> = preferences.getString(PREF_DISCOVERED_API_HOSTS, null)
+        ?.split(',')
+        ?.map { it.trim().trimEnd('/') }
+        ?.filter(::isValidHttpsBase)
+        ?.distinct()
+        .orEmpty()
+
+    private fun recordDiscoveredApiBase(base: String) {
+        val normalized = base.trim().trimEnd('/')
+        if (!isValidHttpsBase(normalized)) return
+        synchronized(blockingConfigRefreshLock) {
+            val existing = loadDiscoveredApiBases()
+            if (normalized in existing) return
+            val merged = (listOf(normalized) + existing).distinct().take(MAX_HISTORICAL_IMAGE_HOSTS)
+            preferences.edit().putString(PREF_DISCOVERED_API_HOSTS, merged.joinToString(",")).apply()
+        }
+    }
+
+    private fun availableApiHosts(): List<String> = buildList {
+        addAll(loadDiscoveredApiBases())
+        configuredCustomApi()?.let(::add)
+        add(activeApiBase)
+        add(DEFAULT_API)
+        add(BACKUP_API)
+    }.map { it.trim().trimEnd('/') }
+        .filter { it.toHttpUrlOrNull() != null }
+        .distinct()
+
     private fun preferredApiBases(): List<String> {
         migrateLegacyMirrorPreference()
         val custom = configuredCustomApi()
@@ -613,7 +796,13 @@ abstract class Lizimh :
             lastObservedCustomApi = custom
             activeApiBase = custom
         }
-        return listOfNotNull(activeApiBase, custom, DEFAULT_API, BACKUP_API).distinct()
+        return listOfNotNull(
+            selectedApiOverride(),
+            activeApiBase,
+            custom,
+            DEFAULT_API,
+            BACKUP_API,
+        ).distinct()
     }
 
     private suspend fun login(email: String, password: String): String {
@@ -803,6 +992,7 @@ abstract class Lizimh :
                                     launch {
                                         try {
                                             if (validateApiBase(httpClient, decoded)) {
+                                                recordDiscoveredApiBase(decoded)
                                                 winner.complete(decoded)
                                             }
                                         } finally {
@@ -903,16 +1093,16 @@ abstract class Lizimh :
 
     private fun isValidHttpsBase(value: String): Boolean = HTTPS_BASE_REGEX.matches(value)
 
-    // 从本地缓存恢复上次解析的图片域名，并在每个会话中同步远程配置（失败或关键域名缺失时按冷却重试）
+    // 从本地缓存恢复上次解析的图片域名，并按 TTL 定期同步远程配置（失败时短退避重试，避免长期停留在过期缓存）
     private suspend fun ensureImageHosts() {
         loadCachedImageHosts()
-        if (imageHostsSynced) return
         val now = Clock.System.now().toEpochMilliseconds()
+        if (lastConfigSyncedAt > 0L && now - lastConfigSyncedAt < CONFIG_SYNC_TTL_MS) return
         if (now - lastConfigAttemptAt < configRetryCooldownMs) return
 
         configMutex.withLock {
-            if (imageHostsSynced) return
             val lockedNow = Clock.System.now().toEpochMilliseconds()
+            if (lastConfigSyncedAt > 0L && lockedNow - lastConfigSyncedAt < CONFIG_SYNC_TTL_MS) return
             if (lockedNow - lastConfigAttemptAt < configRetryCooldownMs) return
             val previousAttemptAt = lastConfigAttemptAt
             lastConfigAttemptAt = lockedNow
@@ -923,6 +1113,7 @@ abstract class Lizimh :
                 lastConfigAttemptAt = previousAttemptAt
                 throw e
             } catch (_: Exception) {
+                configRetryCooldownMs = (configRetryCooldownMs * 2L).coerceAtMost(CONFIG_RETRY_COOLDOWN_MS)
                 null
             } ?: return
             applyRemoteConfig(data)
@@ -948,59 +1139,125 @@ abstract class Lizimh :
             cfImageHost = it
             addImageHost(it)
         }
+        preferences.getString(PREF_CACHED_GENERATOR_LINES, null)?.let(::decodeGeneratorLines)?.let { lines ->
+            if (lines.isNotEmpty()) {
+                activeGeneratorLines = lines
+                val dynamicHosts = lines.filter { it.encrypt }
+                    .mapNotNull { it.url.toHttpUrlOrNull()?.host }
+                    .toSet()
+                if (dynamicHosts.isNotEmpty()) {
+                    extraObfuscatedHosts = extraObfuscatedHosts + dynamicHosts
+                }
+                lines.forEach { addImageHost(it.url) }
+            }
+        }
+        preferences.getString(PREF_HISTORICAL_IMAGE_HOSTS, null)
+            ?.split(',')
+            ?.map(String::trim)
+            ?.filter(IMAGE_HOST_REGEX::matches)
+            ?.forEach { host ->
+                if (host !in imageHosts) {
+                    imageHosts = imageHosts + host
+                }
+            }
+        addImageHost(effectiveCoverHost())
+        addImageHost(effectiveFallbackPlainHost())
+        addImageHost(effectiveChapterHost(currentChapterLineMode()))
     }
 
     private fun applyRemoteConfig(data: JsonElement) {
         val general = runCatching { data.jsonObject["cfg_general"]?.jsonObject }.getOrNull() ?: return
-        val encodedJs = general["img_generator"]?.let {
-            runCatching { it.jsonObject["code"]?.jsonPrimitive?.contentOrNull }.getOrNull()
-        }
+        val generatorObj = runCatching { general["img_generator"]?.jsonObject }.getOrNull()
+        val encodedJs = runCatching { generatorObj?.get("code")?.jsonPrimitive?.contentOrNull }.getOrNull()
         val script = encodedJs?.takeIf(String::isNotBlank)?.let {
             runCatching { Base64.decode(it, Base64.DEFAULT).decodeToString() }.getOrNull()
         }
+        val generatorEntries = runCatching { generatorObj?.get("generators")?.jsonArray }.getOrNull().orEmpty()
+        val activeLines = script?.let { extractActiveGeneratorLines(it, generatorEntries) }.orEmpty()
 
         val plain = general["pic_domain"]?.stringOrNull?.let(::extractProxySrcHost)
             ?: script?.let { extractJsDomain(it, MEDIA_DOMAIN_REGEX) }
         val jpObfuscated = script?.let { extractJsDomain(it, R2_DOMAIN_REGEX) }
+            ?: activeLines.firstOrNull()?.url
         val jpPlain = general["new_app_cover_img_domain"]?.stringOrNull?.let(::extractProxySrcHost)
         val cf = script?.let { extractJsDomain(it, CF_DOMAIN_REGEX) }
 
         val editor = preferences.edit()
         var parsedCount = 0
+        val replacedHosts = mutableListOf<String>()
 
         plain?.let {
+            if (plainImageHost != it) {
+                plainImageHost.toHttpUrlOrNull()?.host?.let(replacedHosts::add)
+            }
             plainImageHost = it
             addImageHost(it)
             editor.putString(PREF_CACHED_PLAIN_HOST, it)
             parsedCount++
         }
         jpObfuscated?.let {
+            if (jpObfuscatedHost != it) {
+                jpObfuscatedHost.toHttpUrlOrNull()?.host?.let(replacedHosts::add)
+            }
             jpObfuscatedHost = it
             addImageHost(it)
             editor.putString(PREF_CACHED_JP_OBFUSCATED_HOST, it)
             parsedCount++
         }
         jpPlain?.let {
+            if (jpPlainImageHost != it) {
+                jpPlainImageHost.toHttpUrlOrNull()?.host?.let(replacedHosts::add)
+            }
             jpPlainImageHost = it
             addImageHost(it)
             editor.putString(PREF_CACHED_JP_PLAIN_HOST, it)
             parsedCount++
         }
         cf?.let {
+            if (cfImageHost != it) {
+                cfImageHost.toHttpUrlOrNull()?.host?.let(replacedHosts::add)
+            }
             cfImageHost = it
             addImageHost(it)
             editor.putString(PREF_CACHED_CF_HOST, it)
             parsedCount++
+        }
+        if (activeLines.isNotEmpty()) {
+            activeGeneratorLines = activeLines
+            editor.putString(PREF_CACHED_GENERATOR_LINES, encodeGeneratorLines(activeLines))
+            val dynamicHosts = activeLines.filter { it.encrypt }
+                .mapNotNull { it.url.toHttpUrlOrNull()?.host }
+                .toSet()
+            extraObfuscatedHosts = dynamicHosts
+            activeLines.forEach { addImageHost(it.url) }
+            parsedCount++
+        }
+        if (replacedHosts.isNotEmpty()) {
+            val mergedHistory = buildList {
+                addAll(replacedHosts)
+                preferences.getString(PREF_HISTORICAL_IMAGE_HOSTS, null)
+                    ?.split(',')
+                    ?.map(String::trim)
+                    ?.filter(IMAGE_HOST_REGEX::matches)
+                    ?.let(::addAll)
+            }.distinct().take(MAX_HISTORICAL_IMAGE_HOSTS)
+            editor.putString(PREF_HISTORICAL_IMAGE_HOSTS, mergedHistory.joinToString(","))
+            mergedHistory.forEach { host ->
+                if (host !in imageHosts) {
+                    imageHosts = imageHosts + host
+                }
+            }
         }
 
         if (parsedCount > 0) {
             editor.apply()
         }
 
-        val hasCoreDomains = plain != null && (jpObfuscated != null || jpPlain != null)
+        val now = Clock.System.now().toEpochMilliseconds()
+        val hasCoreDomains = plain != null && (jpObfuscated != null || jpPlain != null || activeLines.isNotEmpty())
         if (hasCoreDomains) {
-            imageHostsSynced = true
-            configRetryCooldownMs = CONFIG_RETRY_COOLDOWN_MS
+            lastConfigSyncedAt = now
+            configRetryCooldownMs = CONFIG_FAIL_INITIAL_COOLDOWN_MS
         } else {
             // 仅部分解析成功时拉长重试间隔，全失败时按标准冷却重试，避免高频刷配置接口
             configRetryCooldownMs = if (parsedCount > 0) {
@@ -1011,18 +1268,157 @@ abstract class Lizimh :
         }
     }
 
+    // 根据 generators 中启用的函数名（如 img2）从 JS 脚本动态提取对应线路元信息与域名，跳过已下线线路
+    private fun extractActiveGeneratorLines(
+        script: String,
+        generatorEntries: List<JsonElement>,
+    ): List<GeneratorLine> {
+        if (generatorEntries.isEmpty()) return emptyList()
+        val vars = buildMap {
+            JS_VAR_URL_REGEX.findAll(script).forEach { match ->
+                val name = match.groupValues[1]
+                val rawUrl = match.groupValues[3]
+                normalizeImageBase(rawUrl)?.let { put(name, it) }
+            }
+        }
+        val seenUrls = mutableSetOf<String>()
+        return buildList {
+            for (entry in generatorEntries) {
+                val obj = runCatching { entry.jsonObject }.getOrNull() ?: continue
+                val func = obj["func"]?.stringOrNull?.trim().orEmpty()
+                if (func.isEmpty()) continue
+                val body = extractJsFunctionBody(script, func) ?: continue
+                val name = obj["name"]?.stringOrNull?.trim().orEmpty()
+                val text = obj["text"]?.stringOrNull?.trim().orEmpty()
+                val encrypt = runCatching {
+                    obj["encrypt"]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull()
+                }.getOrNull() ?: true
+                val matchedUrls = buildList {
+                    vars.forEach { (varName, url) ->
+                        if (Regex("""\b${Regex.escape(varName)}\b""").containsMatchIn(body)) {
+                            add(url)
+                        }
+                    }
+                    JS_LITERAL_URL_REGEX.findAll(body).forEach { match ->
+                        normalizeImageBase(match.groupValues[2])?.let(::add)
+                    }
+                }.distinct()
+                for (url in matchedUrls) {
+                    if (seenUrls.add(url)) {
+                        add(GeneratorLine(name = name, text = text, url = url, encrypt = encrypt))
+                    }
+                }
+            }
+        }
+    }
+
+    private fun encodeGeneratorLines(lines: List<GeneratorLine>): String = buildJsonArray {
+        lines.forEach { line ->
+            add(
+                buildJsonObject {
+                    put("name", line.name)
+                    put("text", line.text)
+                    put("url", line.url)
+                    put("encrypt", line.encrypt)
+                },
+            )
+        }
+    }.toString()
+
+    private fun decodeGeneratorLines(raw: String): List<GeneratorLine> = runCatching {
+        jsonInstance.parseToJsonElement(raw).jsonArray.mapNotNull { entry ->
+            val obj = runCatching { entry.jsonObject }.getOrNull() ?: return@mapNotNull null
+            val url = obj["url"]?.stringOrNull?.let(::normalizeImageBase) ?: return@mapNotNull null
+            GeneratorLine(
+                name = obj["name"]?.stringOrNull?.trim().orEmpty(),
+                text = obj["text"]?.stringOrNull?.trim().orEmpty(),
+                url = url,
+                encrypt = runCatching {
+                    obj["encrypt"]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull()
+                }.getOrNull() ?: true,
+            )
+        }
+    }.getOrDefault(emptyList())
+
+    // 提取指定 JS 函数的函数体，支持嵌套花括号
+    private fun extractJsFunctionBody(script: String, funcName: String): String? {
+        val header = Regex("""function\s+${Regex.escape(funcName)}\s*\([^)]*\)\s*\{""")
+        val match = header.find(script) ?: return null
+        val start = match.range.last + 1
+        var depth = 1
+        var index = start
+        while (index < script.length && depth > 0) {
+            when (script[index]) {
+                '{' -> depth++
+                '}' -> depth--
+            }
+            index++
+        }
+        return if (depth == 0) script.substring(start, index - 1) else null
+    }
+
+    // 拦截器遇到 403/404/410 时按需同步刷新一次远程配置（加锁与退避冷却保证并发图片只触发一次配置请求）
+    private fun refreshRemoteConfigBlocking(chain: Interceptor.Chain) {
+        val now = Clock.System.now().toEpochMilliseconds()
+        if (lastConfigSyncedAt > 0L && now - lastConfigSyncedAt < CONFIG_RETRY_COOLDOWN_MS) return
+        if (now - lastConfigAttemptAt < configRetryCooldownMs) return
+        synchronized(blockingConfigRefreshLock) {
+            val lockedNow = Clock.System.now().toEpochMilliseconds()
+            if (lastConfigSyncedAt > 0L && lockedNow - lastConfigSyncedAt < CONFIG_RETRY_COOLDOWN_MS) return
+            if (lockedNow - lastConfigAttemptAt < configRetryCooldownMs) return
+            lastConfigAttemptAt = lockedNow
+            for (base in preferredApiBases().take(2)) {
+                try {
+                    val configRequest = buildApiRequest(base, "/app/api/configv3", configParams(), null)
+                    val applied = chain.proceed(configRequest).use { configResponse ->
+                        if (!configResponse.isSuccessful) return@use false
+                        val body = configResponse.body.string()
+                        val root = runCatching {
+                            jsonInstance.parseToJsonElement(body).jsonObject
+                        }.getOrNull() ?: return@use false
+                        val code = root["code"]?.intOrNull
+                        if (code != 200 && code != 201) return@use false
+                        val data = root["data"] ?: return@use false
+                        activeApiBase = base
+                        applyRemoteConfig(data)
+                        true
+                    }
+                    if (applied) return
+                } catch (_: Exception) {
+                    // 尝试下一个 API 入口；全失败时继续使用现有配置候选域名
+                }
+            }
+            configRetryCooldownMs = (configRetryCooldownMs * 2L).coerceAtMost(CONFIG_RETRY_COOLDOWN_MS)
+        }
+    }
+
+    // 兼容标准 ?src=... 代理、无 ? 的百度路径式代理（.../app=2001&...&src=...）以及纯直连图床地址
     private fun extractProxySrcHost(proxyUrl: String): String? {
-        val src = proxyUrl.toHttpUrlOrNull()?.queryParameter("src") ?: return null
-        return normalizeImageBase(src, upgradeDefaultHttpToHttps = true)
+        val trimmed = proxyUrl.trim()
+        if (trimmed.isEmpty()) return null
+        val querySrc = trimmed.toHttpUrlOrNull()?.queryParameter("src")
+        if (querySrc != null) {
+            return normalizeImageBase(querySrc)
+        }
+        val pathSrc = PROXY_SRC_REGEX.find(trimmed)?.groupValues?.getOrNull(1)
+        if (pathSrc != null) {
+            val decoded = "https://placeholder.invalid/?src=${pathSrc.replace("+", "%2B")}"
+                .toHttpUrlOrNull()
+                ?.queryParameter("src")
+                ?: return null
+            return normalizeImageBase(decoded)
+        }
+        if ('=' in trimmed) return null
+        return normalizeImageBase(trimmed)
     }
 
     private fun extractJsDomain(script: String, regex: Regex): String? {
         val raw = regex.find(script)?.groupValues?.getOrNull(2) ?: return null
-        return normalizeImageBase(raw, upgradeDefaultHttpToHttps = false)
+        return normalizeImageBase(raw)
     }
 
-    // 校验图片域名合法性，保留非默认端口与路径；默认端口的代理 src 可按需升级为 https，防止将坏值写入缓存
-    private fun normalizeImageBase(rawUrl: String, upgradeDefaultHttpToHttps: Boolean = false): String? {
+    // 校验图片域名合法性，原样保留服务端返回的协议（http/https）、非默认端口与路径，防止将坏值写入缓存
+    private fun normalizeImageBase(rawUrl: String): String? {
         val url = rawUrl.trim().toHttpUrlOrNull() ?: return null
         if (url.scheme != "https" && url.scheme != "http") return null
         if (url.username.isNotEmpty() || url.password.isNotEmpty()) return null
@@ -1030,10 +1426,9 @@ abstract class Lizimh :
         if (!IMAGE_HOST_REGEX.matches(url.host)) return null
         val isDefaultPort = (url.scheme == "http" && url.port == 80) ||
             (url.scheme == "https" && url.port == 443)
-        val scheme = if (upgradeDefaultHttpToHttps && isDefaultPort) "https" else url.scheme
         val portSuffix = if (isDefaultPort) "" else ":${url.port}"
         val path = url.encodedPath.trimEnd('/')
-        return "$scheme://${url.host}$portSuffix$path"
+        return "${url.scheme}://${url.host}$portSuffix$path"
     }
 
     private fun addImageHost(base: String) {
@@ -1058,21 +1453,47 @@ abstract class Lizimh :
         return ParsedImage(path = path, jp = jp, absolute = null)
     }
 
-    private fun resolveImageUrl(value: String?): String? {
+    private fun currentChapterLineMode(): String = preferences.getString(PREF_IMAGE_HOST, PREF_IMAGE_AUTO)
+        ?.trim()
+        ?.takeIf(String::isNotEmpty)
+        ?: PREF_IMAGE_AUTO
+
+    private fun effectiveCoverHost(): String {
+        val selected = preferences.getString(PREF_COVER_HOST_MODE, PREF_HOST_AUTO)?.trim().orEmpty()
+        if (selected.isEmpty() || selected == PREF_HOST_AUTO) return plainImageHost
+        return normalizeImageBase(selected) ?: plainImageHost
+    }
+
+    private fun effectiveFallbackPlainHost(): String {
+        val selected = preferences.getString(PREF_FALLBACK_HOST_MODE, PREF_HOST_AUTO)?.trim().orEmpty()
+        if (selected.isEmpty() || selected == PREF_HOST_AUTO) return jpPlainImageHost
+        return normalizeImageBase(selected) ?: jpPlainImageHost
+    }
+
+    private fun effectiveChapterHost(lineMode: String): String = when (lineMode) {
+        PREF_IMAGE_AUTO -> jpObfuscatedHost
+        PREF_IMAGE_FMIMG -> jpPlainImageHost
+        PREF_IMAGE_MEDIA -> plainImageHost
+        else -> normalizeImageBase(lineMode) ?: jpObfuscatedHost
+    }
+
+    // 解析漫画封面（picY/picX）：无 $jp$ 走封面域名（默认由 configv3.pic_domain 自动选择），不写死任何路径规则
+    private fun resolveImageUrl(value: String?): String? = resolveImageUrlInternal(value, chapterImage = false)
+
+    // 解析章节图与章节缩略图：遵循新版 img_generator 逻辑，统一剥 $jp$ 前缀按章节图片域名设置分发
+    private fun resolveChapterImageUrl(value: String?): String? = resolveImageUrlInternal(value, chapterImage = true)
+
+    private fun resolveImageUrlInternal(value: String?, chapterImage: Boolean): String? {
         val raw = value?.trim().orEmpty()
         if (raw.isEmpty()) return null
         loadCachedImageHosts()
         val image = parseImageValue(raw)
-        val lineMode = preferences.getString(PREF_IMAGE_HOST, PREF_IMAGE_AUTO) ?: PREF_IMAGE_AUTO
+        val lineMode = currentChapterLineMode()
 
         image.absolute?.let { absolute ->
             val parsed = absolute.toHttpUrlOrNull() ?: return absolute
             if (parsed.host in currentObfuscatedHosts()) {
-                val targetHost = when (lineMode) {
-                    PREF_IMAGE_FMIMG -> jpPlainImageHost
-                    PREF_IMAGE_MEDIA -> plainImageHost
-                    else -> jpObfuscatedHost
-                }
+                val targetHost = effectiveChapterHost(lineMode)
                 addImageHost(targetHost)
                 return buildImageUrl(targetHost, parsed)
             }
@@ -1081,10 +1502,11 @@ abstract class Lizimh :
         }
 
         if (image.path.isEmpty()) return null
-        val host = when (lineMode) {
-            PREF_IMAGE_MEDIA -> plainImageHost
-            PREF_IMAGE_FMIMG -> if (image.jp) jpPlainImageHost else plainImageHost
-            else -> if (image.jp) jpObfuscatedHost else plainImageHost
+        val useChapterLine = image.jp || chapterImage
+        val host = if (useChapterLine) {
+            effectiveChapterHost(lineMode)
+        } else {
+            effectiveCoverHost()
         }
         addImageHost(host)
         return host.trimEnd('/') + image.path
@@ -1097,22 +1519,88 @@ abstract class Lizimh :
         return path + query
     }
 
+    // 剥离已知带路径前缀图床（如 fmimg.lizimh.net/jp）的基础路径，避免跨域名切换时重复拼接前缀
+    private fun relativeImagePathAndQuery(url: HttpUrl): String {
+        var path = url.encodedPath.ifEmpty { "/" }
+        val knownBases = buildList {
+            add(effectiveCoverHost())
+            add(plainImageHost)
+            add(effectiveFallbackPlainHost())
+            add(jpPlainImageHost)
+            add(jpObfuscatedHost)
+            add(cfImageHost)
+            activeGeneratorLines.forEach { add(it.url) }
+        }.distinct()
+        for (base in knownBases) {
+            val parsedBase = base.toHttpUrlOrNull() ?: continue
+            val basePath = parsedBase.encodedPath.trimEnd('/')
+            if (basePath.isNotEmpty() && url.host.equals(parsedBase.host, ignoreCase = true)) {
+                if (path == basePath) {
+                    path = "/"
+                    break
+                } else if (path.startsWith("$basePath/")) {
+                    path = path.substring(basePath.length)
+                    break
+                }
+            }
+        }
+        val query = url.encodedQuery?.takeIf(String::isNotEmpty)?.let { "?$it" }.orEmpty()
+        return path + query
+    }
+
     // 换域名或兜底拼图时保留原 encodedPath 与 encodedQuery，避免重复编码且不携带 fragment
     private fun buildImageUrl(
         baseHost: String,
         originalUrl: HttpUrl,
-    ): String = baseHost.trimEnd('/') + normalizedPathAndQuery(originalUrl)
+    ): String = baseHost.trimEnd('/') + relativeImagePathAndQuery(originalUrl)
 
     private fun currentObfuscatedHosts(): Set<String> = buildSet {
         addAll(OBFUSCATED_IMAGE_HOSTS)
         jpObfuscatedHost.toHttpUrlOrNull()?.host?.let(::add)
         cfImageHost.toHttpUrlOrNull()?.host?.let(::add)
+        activeGeneratorLines.filter { it.encrypt }.mapNotNull { it.url.toHttpUrlOrNull()?.host }.forEach(::add)
+        addAll(extraObfuscatedHosts)
+    }
+
+    private fun currentActiveImageHosts(): Set<String> = buildSet {
+        effectiveCoverHost().toHttpUrlOrNull()?.host?.let(::add)
+        plainImageHost.toHttpUrlOrNull()?.host?.let(::add)
+        effectiveFallbackPlainHost().toHttpUrlOrNull()?.host?.let(::add)
+        jpPlainImageHost.toHttpUrlOrNull()?.host?.let(::add)
+        effectiveChapterHost(currentChapterLineMode()).toHttpUrlOrNull()?.host?.let(::add)
+        jpObfuscatedHost.toHttpUrlOrNull()?.host?.let(::add)
+        cfImageHost.toHttpUrlOrNull()?.host?.let(::add)
+        addAll(extraObfuscatedHosts)
+    }
+
+    private fun selectFallbackImageUrl(originalUrl: HttpUrl, requireHttps: Boolean = false): HttpUrl? {
+        val coverHost = effectiveCoverHost()
+        val fallbackPlain = effectiveFallbackPlainHost()
+        val candidates = if (originalUrl.host in currentObfuscatedHosts()) {
+            linkedSetOf(fallbackPlain, jpPlainImageHost, coverHost, plainImageHost)
+        } else {
+            linkedSetOf(coverHost, plainImageHost, fallbackPlain, jpPlainImageHost)
+        }
+        for (base in candidates) {
+            val candidateUrl = buildImageUrl(base, originalUrl).toHttpUrlOrNull() ?: continue
+            if (requireHttps && candidateUrl.scheme != "https") continue
+            if (candidateUrl != originalUrl) return candidateUrl
+        }
+        return null
+    }
+
+    private fun isApiOrDohRequest(request: Request): Boolean {
+        val url = request.url
+        if (url.encodedPath.startsWith("/app/api/")) return true
+        if (request.header("User-Agent") == API_USER_AGENT) return true
+        if (request.header("Accept") == "application/dns-json") return true
+        return DOH_HOSTS.any { it.equals(url.host, ignoreCase = true) }
     }
 
     // 针对旧格式无 $jp$ 章节，优先使用 0 字节 HEAD（必要时降级小范围字节头校验）并发探测并只返回确认存在页
     private suspend fun probeLegacyPages(directory: String, extension: String): List<String> {
         var lineError: Throwable? = null
-        val hosts = linkedSetOf(plainImageHost, jpPlainImageHost)
+        val hosts = linkedSetOf(effectiveFallbackPlainHost(), jpPlainImageHost, effectiveCoverHost(), plainImageHost)
         for (host in hosts) {
             try {
                 val result = probeOnHost(host, directory, extension)
@@ -1245,6 +1733,7 @@ abstract class Lizimh :
             .head()
             .header("User-Agent", IMAGE_USER_AGENT)
             .header("Referer", IMAGE_REFERER)
+            .header(HEADER_SKIP_FALLBACK, "1")
             .build()
         val headResult: Boolean? = try {
             client.call(headRequest, ensureSuccess = false).use { response ->
@@ -1293,6 +1782,7 @@ abstract class Lizimh :
             .header("User-Agent", IMAGE_USER_AGENT)
             .header("Referer", IMAGE_REFERER)
             .header("Range", "bytes=0-15")
+            .header(HEADER_SKIP_FALLBACK, "1")
             .build()
         return try {
             client.call(rangeRequest, ensureSuccess = false).use { response ->
@@ -1370,12 +1860,83 @@ abstract class Lizimh :
         }
     }
 
-    // 拦截混淆图床（如 t2.yuhao.asia）的响应，仅缓冲并无损还原前 64 KiB，剩余明文部分流式转发
+    // 图片请求失败（403/404/410 或已过期域名建连失败）时，按需刷新配置并用其他配置候选域名最多重试一次
+    private inner class ImageFallbackInterceptor : Interceptor {
+        override fun intercept(chain: Interceptor.Chain): Response {
+            loadCachedImageHosts()
+            val rawRequest = chain.request()
+            val skipFallback = rawRequest.header(HEADER_SKIP_FALLBACK) != null
+            val request = if (skipFallback) {
+                rawRequest.newBuilder().removeHeader(HEADER_SKIP_FALLBACK).build()
+            } else {
+                rawRequest
+            }
+            if (skipFallback || request.method != "GET" || isApiOrDohRequest(request)) {
+                return chain.proceed(request)
+            }
+
+            var originalError: IOException? = null
+            var cleartextBlocked = false
+            val response = try {
+                chain.proceed(request)
+            } catch (e: IOException) {
+                cleartextBlocked = request.url.scheme == "http" && e is UnknownServiceException
+                // 仅在请求已过期/非当前活跃域名，或明文 HTTP 被系统策略禁止时尝试换配置候选域名兜底，避免断网放大请求
+                if (!cleartextBlocked && request.url.host in currentActiveImageHosts()) throw e
+                originalError = e
+                null
+            }
+
+            if (response != null) {
+                if (response.isSuccessful) return response
+                if (response.code != 403 && response.code != 404 && response.code != 410) {
+                    return response
+                }
+            }
+            if (chain.call().isCanceled()) {
+                if (response != null) return response
+                throw checkNotNull(originalError)
+            }
+
+            try {
+                refreshRemoteConfigBlocking(chain)
+
+                val retryUrl = selectFallbackImageUrl(request.url, requireHttps = cleartextBlocked)
+                if (retryUrl != null && !chain.call().isCanceled()) {
+                    val retryRequest = request.newBuilder()
+                        .url(retryUrl)
+                        .removeHeader("Host")
+                        .header("User-Agent", IMAGE_USER_AGENT)
+                        .header("Referer", IMAGE_REFERER)
+                        .build()
+                    try {
+                        val retryResponse = chain.proceed(retryRequest)
+                        val retryContentType = retryResponse.header("Content-Type").orEmpty().lowercase()
+                        if (retryResponse.isSuccessful && !isNonImageContentType(retryContentType)) {
+                            runCatching { response?.close() }
+                            return retryResponse
+                        }
+                        runCatching { retryResponse.close() }
+                    } catch (_: IOException) {
+                        // 兜底重试失败时保留原始响应或原始异常，不继续循环重试
+                    }
+                }
+            } catch (e: Throwable) {
+                runCatching { response?.close() }
+                throw e
+            }
+
+            if (response != null) return response
+            throw checkNotNull(originalError)
+        }
+    }
+
+    // 拦截混淆图床（如 img.xn--49sp21ev1t.com / t2.yuhao.asia）的响应，仅缓冲并无损还原前 64 KiB，剩余明文部分流式转发
     private inner class ImageDecodeInterceptor : Interceptor {
         override fun intercept(chain: Interceptor.Chain): Response {
             loadCachedImageHosts()
             val request = chain.request()
-            if (request.url.host !in currentObfuscatedHosts()) {
+            if (request.method != "GET" || request.url.host !in currentObfuscatedHosts()) {
                 return chain.proceed(request)
             }
             // 分段 Range 响应无法从文件头起完整解码，仅对混淆域名移除 Range 头
@@ -1440,7 +2001,7 @@ abstract class Lizimh :
         }
 
         private fun fetchPlainImageFallback(chain: Interceptor.Chain, originalUrl: HttpUrl): Response? {
-            for (host in linkedSetOf(jpPlainImageHost, DEFAULT_JP_PLAIN_IMAGE_HOST)) {
+            for (host in linkedSetOf(effectiveFallbackPlainHost(), jpPlainImageHost, DEFAULT_JP_PLAIN_IMAGE_HOST)) {
                 val fallbackUrl = buildImageUrl(host, originalUrl).toHttpUrlOrNull() ?: continue
                 val fallbackRequest = Request.Builder()
                     .url(fallbackUrl)
@@ -1560,6 +2121,20 @@ abstract class Lizimh :
         val absolute: String?,
     )
 
+    private class GeneratorLine(
+        val name: String,
+        val text: String,
+        val url: String,
+        val encrypt: Boolean,
+    ) {
+        fun displayLabel(): String = when {
+            name.isNotEmpty() && text.isNotEmpty() -> "$name - $text"
+            name.isNotEmpty() -> name
+            text.isNotEmpty() -> text
+            else -> "服务端线路"
+        }
+    }
+
     private open class ApiException(message: String) : IOException(message)
 
     private class ApiAuthException(message: String) : ApiException(message)
@@ -1584,8 +2159,8 @@ abstract class Lizimh :
             "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148"
         private const val IMAGE_REFERER = "https://www.lizimh.com/"
 
-        private const val DEFAULT_PLAIN_IMAGE_HOST = "https://media.imgo.buzz"
-        private const val DEFAULT_JP_OBFUSCATED_HOST = "https://t2.yuhao.asia"
+        private const val DEFAULT_PLAIN_IMAGE_HOST = "https://x0.lizimh.net"
+        private const val DEFAULT_JP_OBFUSCATED_HOST = "http://img.xn--49sp21ev1t.com"
         private const val DEFAULT_JP_PLAIN_IMAGE_HOST = "https://fmimg.lizimh.net/jp"
         private const val DEFAULT_CF_IMAGE_HOST = "https://pic.lizimh.net"
 
@@ -1597,7 +2172,7 @@ abstract class Lizimh :
         )
 
         private val BUILTIN_IMAGE_HOSTS = setOf(
-            "media.imgo.buzz",
+            "x0.lizimh.net",
             "t2.yuhao.asia",
             "pic.lizimh.net",
             "fmimg.lizimh.net",
@@ -1607,10 +2182,15 @@ abstract class Lizimh :
 
         private val TXT_NAMES = listOf("adnet.lizimh.com", "adnet.lizi.lat")
         private val DOH_PROVIDERS = listOf("https://dns.alidns.com/resolve", "https://dns.google/resolve")
+        private val DOH_HOSTS = setOf("dns.alidns.com", "dns.google")
         private const val DISCOVERY_COOLDOWN_MS = 30_000L
         private const val DISCOVERY_TIMEOUT_MS = 10_000L
+        private const val CONFIG_SYNC_TTL_MS = 6L * 60L * 60L * 1000L
+        private const val CONFIG_FAIL_INITIAL_COOLDOWN_MS = 15_000L
         private const val CONFIG_RETRY_COOLDOWN_MS = 60_000L
         private const val CONFIG_PARTIAL_RETRY_COOLDOWN_MS = 300_000L
+        private const val MAX_HISTORICAL_IMAGE_HOSTS = 8
+        private const val HEADER_SKIP_FALLBACK = "X-Lizimh-Skip-Fallback"
         private const val MAX_AD_CLAIM_WAIT_SECONDS = 70L
 
         private const val PAGE_SIZE = 15
@@ -1633,6 +2213,11 @@ abstract class Lizimh :
         private const val PREF_CACHED_EMAIL = "cached_auth_email"
         private const val PREF_AUTO_AD_UNLOCK = "auto_ad_unlock"
 
+        private const val PREF_HOST_AUTO = "auto"
+        private const val PREF_API_HOST_MODE = "api_host_mode"
+        private const val PREF_COVER_HOST_MODE = "cover_host_mode"
+        private const val PREF_FALLBACK_HOST_MODE = "fallback_host_mode"
+
         private const val PREF_IMAGE_HOST = "image_host_mode"
         private const val PREF_IMAGE_AUTO = "auto"
         private const val PREF_IMAGE_FMIMG = "fmimg"
@@ -1643,10 +2228,13 @@ abstract class Lizimh :
         private const val PREF_CHAPTER_MODE_ALL = "all"
         private const val PREF_CHAPTER_MODE_VOLUME = "volume"
 
+        private const val PREF_DISCOVERED_API_HOSTS = "discovered_api_hosts"
         private const val PREF_CACHED_PLAIN_HOST = "cached_plain_image_host"
         private const val PREF_CACHED_JP_OBFUSCATED_HOST = "cached_jp_obfuscated_host"
         private const val PREF_CACHED_JP_PLAIN_HOST = "cached_jp_plain_image_host"
         private const val PREF_CACHED_CF_HOST = "cached_cf_image_host"
+        private const val PREF_CACHED_GENERATOR_LINES = "cached_generator_lines"
+        private const val PREF_HISTORICAL_IMAGE_HOSTS = "historical_image_hosts"
 
         private val HTTPS_BASE_REGEX = Regex(
             """^https://(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,63}$""",
@@ -1663,6 +2251,12 @@ abstract class Lizimh :
         private val CONTENT_RANGE_REGEX = Regex("""/(\d+)\s*$""")
         private val TOKEN_PREFIX_REGEX = Regex("""^(?:jwt:\s*|Bearer\s+)""", RegexOption.IGNORE_CASE)
         private val TXT_STRIP_REGEX = Regex("""["'\s]""")
+        private val PROXY_SRC_REGEX = Regex("""(?:^|[?&/])src=([^&#?]+)""", RegexOption.IGNORE_CASE)
+        private val JS_VAR_URL_REGEX = Regex(
+            """(?:var|let|const)\s+([A-Za-z_${'$'}][A-Za-z0-9_${'$'}]*)\s*=\s*(['"])(https?://[^'"]+)\2""",
+            RegexOption.IGNORE_CASE,
+        )
+        private val JS_LITERAL_URL_REGEX = Regex("""(['"])(https?://[^'"]+)\1""", RegexOption.IGNORE_CASE)
         private val MEDIA_DOMAIN_REGEX = Regex("""MEDIA_DOMAIN\s*=\s*(['"])(https?://[^'"]+)\1""", RegexOption.IGNORE_CASE)
         private val R2_DOMAIN_REGEX = Regex("""R2_PUBLIC\s*=\s*(['"])(https?://[^'"]+)\1""", RegexOption.IGNORE_CASE)
         private val CF_DOMAIN_REGEX = Regex("""CF_DOMAIN\s*=\s*(['"])(https?://[^'"]+)\1""", RegexOption.IGNORE_CASE)
